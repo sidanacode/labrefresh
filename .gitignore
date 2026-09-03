@@ -1,0 +1,13 @@
+# Contains your signed-in browser session - never commit or share this
+browser-profile/
+
+# Screenshots and page dumps can contain live API keys
+debug/
+
+# Your personal settings (course URL, paths)
+config.json
+
+__pycache__/
+*.pyc
+*.bak
+*.tmp

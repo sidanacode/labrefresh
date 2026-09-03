@@ -1,0 +1,13 @@
+{
+    "lesson_url": "https://partner-academy.databricks.com/learn/courses/0000/your-course/lessons/00000/your-lab-lesson",
+    "lesson_match": "Lab Environment",
+    "model": "system.ai.claude-opus-5",
+    "settings_path": "~/.claude/settings.json",
+    "profile_dir": "browser-profile",
+    "lab_wait_seconds": 900,
+    "cookie_choice": "Reject All",
+    "extra_env": {
+        "ENABLE_PROMPT_CACHING_1H": "1",
+        "ENABLE_TOOL_SEARCH": "1"
+    }
+}
