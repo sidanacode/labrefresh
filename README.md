@@ -45,11 +45,11 @@ python refresh_lab.py --login
 ```
 
 A browser window opens. Sign in normally — **including any SSO redirect or emailed one-time
-code**. The script watches and exits by itself once it sees you are signed in. Your session is
-saved in `browser-profile/`, so later runs need no password.
+code**. The script watches every tab and exits by itself a few seconds after it sees you are
+signed in. Your session is saved in `browser-profile/`, so later runs need no password.
 
-> If a lab is already running, also open its workspace URL in a tab of that same window. That
-> saves the workspace session too.
+> Pressing Ctrl+C is also fine — it checks whether the sign-in completed and saves the session
+> either way.
 
 ## Everyday use
 
@@ -95,13 +95,18 @@ The script only replaces the keys it manages (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE
 3. Clicks the lab lesson **in the syllabus** — the *Retake the lesson* button does not exist
    until that lesson is selected.
 4. Clicks **Retake the lesson**, which opens the lab provider in a new tab.
-5. Scans every open tab every few seconds for a `https://dbc-....cloud.databricks.com`
-   address, so it continues the moment the lab is ready instead of sleeping a fixed time.
-6. Opens `<workspace>/ml/ai-gateway`, opens the integration panel, selects Claude Code CLI and
+5. Scans every open tab for a `https://dbc-....cloud.databricks.com` address, so it continues
+   the moment the lab is ready instead of sleeping a fixed time.
+6. Waits for the lab to finish signing in to that workspace. The lab does this with a SAML
+   handshake inside the Vocareum panel's iframe, which sets a session cookie scoped to the
+   lab's hostname. The hostname is readable on the page several seconds *before* the handshake
+   completes, and anything that navigates in between is served `login.html` — so this waits for
+   the cookie rather than for the URL.
+7. Opens `<workspace>/ml/ai-gateway`, opens the integration panel, selects Claude Code CLI and
    your model, clicks **Generate API Key**, then clicks the reveal button (the key is shown
    masked) and reads it.
-7. Sends one tiny request to the gateway to prove the key works.
-8. Writes the settings file atomically, keeping a `.bak` of the old one.
+8. Sends one tiny request to the gateway to prove the key works.
+9. Writes the settings file atomically, keeping a `.bak` of the old one.
 
 Sign-in is deliberately *not* automated: SSO plus an emailed one-time code cannot be scripted
 safely, and no password is ever stored. You sign in by hand, and the saved cookies cover every
@@ -136,8 +141,11 @@ shown in the syllabus.
 The gateway UI changed, or the workspace does not offer coding-agent integration. Run with
 `--headed` to watch, and check `debug/`.
 
-**`The workspace asked for a login`**
-Run `--login` and open the workspace URL in a tab of that window, so its session is saved too.
+**`The lab never signed in to its workspace`**
+The lab started but its workspace SSO handshake never finished, so the gateway would only show
+a login page. Retry, or run `--headed` to watch the lab start. Signing in by hand does not help
+here: the workspace session cookie is scoped to the lab's hostname, and every relaunch gets a
+new hostname.
 
 **`No workspace URL after ...s`**
 The lab was still provisioning. Raise `lab_wait_seconds`, or just run it again.

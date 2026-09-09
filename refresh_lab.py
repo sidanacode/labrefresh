@@ -19,6 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -37,6 +38,8 @@ DEFAULTS = {
 WORKSPACE_RE = re.compile(r"https://[a-z0-9-]*dbc-[a-z0-9-]+\.cloud\.databricks\.com")
 TOKEN_RE = re.compile(r"\bdapi[0-9a-f]{20,64}\b")
 SIGNIN_RE = re.compile(r"/learn/signin|login\.html|/saml|/oauth", re.I)
+
+LOGGED_IN_MARKERS = ("user menu", "my courses", "syllabus", "course completed", "retake")
 
 
 class Failure(Exception):
@@ -117,51 +120,110 @@ def launch(playwright, cfg, headless):
         raise
 
 
-def settle(page, timeout=45000, pause=4000):
+def poll(check, timeout, interval=0.5, label=None):
+    """Call check() until it returns something truthy. Returns that, or None."""
+    deadline = time.time() + timeout
+    announced = time.time()
+    while True:
+        try:
+            result = check()
+        except Exception:
+            result = None
+        if result:
+            return result
+        left = deadline - time.time()
+        if left <= 0:
+            return None
+        if label and time.time() - announced > 20:
+            log(f"  waiting for {label}... {int(left)}s left")
+            announced = time.time()
+        time.sleep(min(interval, max(left, 0.05)))
+
+
+def text_of(target, timeout=1500):
+    """Visible text of a page or frame; '' if it cannot be read right now."""
     try:
-        page.wait_for_load_state("networkidle", timeout=timeout)
+        return target.locator("body").inner_text(timeout=timeout) or ""
     except Exception:
-        pass
-    page.wait_for_timeout(pause)
+        return ""
 
 
-LOGGED_IN_MARKERS = ("user menu", "my courses", "syllabus", "course completed", "retake")
-
-
-def at_login_screen(page):
-    """Negative check, for pages where we have no reliable logged-in marker."""
-    if SIGNIN_RE.search(page.url):
-        return True
+def try_click(target, selector, timeout=1000):
     try:
-        if page.locator("input[type=password]").count() > 0:
-            return True
-        return "continue with sso" in page.locator("body").inner_text().lower()
+        target.locator(selector).first.click(timeout=timeout)
+        return True
     except Exception:
         return False
 
 
-def lms_signed_in(page, attempts=5):
-    """Positive check: look for logged-in content, not merely the absence of a login form.
+def click_any(page, patterns, timeout=8000, required=False, what=""):
+    """Click the first of several possible controls.
 
-    A blank still-loading SPA is indistinguishable from a logged-in page otherwise,
-    which used to make an expired session look valid.
+    Every candidate is retried inside one shared deadline, so a missing control
+    costs `timeout` in total rather than `timeout` per candidate.
     """
-    for _ in range(attempts):
-        if SIGNIN_RE.search(page.url):
-            return False
-        try:
-            body = page.locator("body").inner_text().lower()
-        except Exception:
-            body = ""
-        if "continue with sso" in body or page.locator("input[type=password]").count() > 0:
-            return False
-        if any(marker in body for marker in LOGGED_IN_MARKERS):
-            return True
-        page.wait_for_timeout(5000)
+    def attempt():
+        for pattern in patterns:
+            rx = re.compile(pattern, re.I)
+            for locator in (
+                page.get_by_role("button", name=rx),
+                page.get_by_role("link", name=rx),
+                page.get_by_text(rx),
+            ):
+                try:
+                    element = locator.first
+                    element.wait_for(state="visible", timeout=400)
+                    element.click(timeout=2000)
+                    return pattern
+                except Exception:
+                    continue
+        return None
+
+    hit = poll(attempt, timeout / 1000, interval=0.3)
+    if hit:
+        log(f"  clicked '{hit}'")
+        return True
+    if required:
+        raise Failure(f"Could not find {what or patterns[0]} on the page.")
     return False
 
 
-def dump(context, cfg, tag):
+def choose_option(page, label, value, required=True, timeout=15000):
+    rx_label, rx_value = re.compile(label, re.I), re.compile(re.escape(value), re.I)
+
+    def attempt():
+        try:
+            page.get_by_label(rx_label).select_option(label=value, timeout=1500)
+            return True
+        except Exception:
+            pass
+        openers = (
+            page.get_by_role("combobox", name=rx_label),
+            page.get_by_label(rx_label),
+            page.locator(f"//*[contains(text(),'{label}')]/following::*[@role='combobox'][1]"),
+        )
+        for opener in openers:
+            try:
+                opener.first.click(timeout=1200)
+            except Exception:
+                continue
+            for option in (page.get_by_role("option", name=rx_value), page.get_by_text(rx_value)):
+                try:
+                    option.first.click(timeout=1500)
+                    return True
+                except Exception:
+                    continue
+        return None
+
+    if poll(attempt, timeout / 1000, interval=0.3):
+        log(f"  set {label} = {value}")
+        return True
+    if required:
+        raise Failure(f"Could not set '{label}' to '{value}'.")
+    return False
+
+
+def dump(context, tag):
     out = HERE / "debug"
     out.mkdir(exist_ok=True)
     stamp = datetime.now().strftime("%H%M%S")
@@ -174,133 +236,110 @@ def dump(context, cfg, tag):
     log("  note: debug files can contain secrets - delete them once you are done")
 
 
-def scan(context, regex, timeout, label, as_text=False):
-    """Poll every frame of every tab until regex matches."""
-    deadline = time.time() + timeout
-    reported = 0.0
-    while time.time() < deadline:
-        for page in list(context.pages):
-            for frame in page.frames:
-                try:
-                    if as_text:
-                        raw = frame.evaluate("() => document.body ? document.body.textContent : ''")
-                        raw = re.sub(r"\s+", "", raw or "")
-                    else:
-                        raw = frame.content()
-                    found = regex.search(raw)
-                except Exception:
-                    continue
-                if found:
-                    return found.group(0)
-        if time.time() - reported > 30:
-            log(f"  waiting for {label}... {int(deadline - time.time())}s left")
-            reported = time.time()
-        time.sleep(3)
-    return None
-
-
-def click_any(page, patterns, timeout=8000, required=False, what=""):
-    for pattern in patterns:
-        rx = re.compile(pattern, re.I)
-        for locator in (
-            page.get_by_role("button", name=rx),
-            page.get_by_role("link", name=rx),
-            page.get_by_text(rx),
-        ):
-            try:
-                element = locator.first
-                element.wait_for(state="visible", timeout=timeout)
-                element.click()
-                log(f"  clicked '{pattern}'")
-                return True
-            except Exception:
-                continue
-    if required:
-        raise Failure(f"Could not find {what or patterns[0]} on the page.")
-    return False
-
-
-def choose_option(page, label, value, required=True):
-    rx_label, rx_value = re.compile(label, re.I), re.compile(re.escape(value), re.I)
+def lms_state(page):
+    """'in', 'out', or 'unknown' from one cheap look at the page."""
     try:
-        page.get_by_label(rx_label).select_option(label=value, timeout=3000)
-        log(f"  set {label} = {value}")
-        return True
+        if page.is_closed():
+            return "unknown"
+        if SIGNIN_RE.search(page.url):
+            return "out"
+        text = text_of(page).lower()
+        if any(marker in text for marker in LOGGED_IN_MARKERS):
+            # A positive marker outranks a leftover SSO widget elsewhere in the DOM.
+            return "in"
+        if "continue with sso" in text or page.locator("input[type=password]").count():
+            return "out"
     except Exception:
         pass
-    openers = [
-        page.get_by_role("combobox", name=rx_label),
-        page.get_by_label(rx_label),
-        page.locator(f"//*[contains(text(),'{label}')]/following::*[@role='combobox'][1]"),
-    ]
-    for opener in openers:
-        try:
-            opener.first.click(timeout=4000)
-        except Exception:
-            continue
-        for option in (page.get_by_role("option", name=rx_value), page.get_by_text(rx_value)):
-            try:
-                option.first.click(timeout=4000)
-                log(f"  set {label} = {value}")
-                return True
-            except Exception:
-                continue
-    if required:
-        raise Failure(f"Could not set '{label}' to '{value}'.")
-    return False
+    return "unknown"
+
+
+def wait_lms_state(page, timeout=45, label="the lesson page"):
+    def decided():
+        state = lms_state(page)
+        return state if state != "unknown" else None
+
+    return poll(decided, timeout, label=label) or "unknown"
 
 
 def open_lesson(context, cfg):
     page = context.pages[0] if context.pages else context.new_page()
     log("opening the lesson page")
     page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
-    settle(page)
-    if not lms_signed_in(page):
+    state = wait_lms_state(page)
+    if state == "out":
         raise Failure("Session expired. Run:  python refresh_lab.py --login")
+    if state == "unknown":
+        raise Failure(
+            "The lesson page never finished loading. Check your network, or run "
+            "--headed to watch it."
+        )
     return page
+
+
+def select_lab_lesson(page, match):
+    for selector in ("dcb-sh-content-title", "[class*=list-item-title]", "li"):
+        try:
+            item = page.locator(selector, has_text=match).first
+            item.wait_for(state="visible", timeout=600)
+            item.click(timeout=2000)
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def find_workspace(context):
+    """The lab exposes its workspace host as an iframe URL, and as text on the panel."""
+    for page in list(context.pages):
+        for frame in page.frames:
+            found = WORKSPACE_RE.search(frame.url or "")
+            if found:
+                return found.group(0)
+    for page in list(context.pages):
+        for frame in page.frames:
+            try:
+                found = WORKSPACE_RE.search(frame.content())
+            except Exception:
+                continue
+            if found:
+                return found.group(0)
+    return None
 
 
 def get_workspace(context, cfg):
     page = open_lesson(context, cfg)
 
-    for label in (cfg["cookie_choice"], "Accept All", "Reject All"):
-        if label and click_any(page, [re.escape(label)], timeout=4000):
+    for label in dict.fromkeys([cfg["cookie_choice"], "Reject All", "Accept All"]):
+        if label and click_any(page, [re.escape(label)], timeout=2500):
             break
 
     # The retake control only renders once the lab lesson is selected in the
     # syllabus. Never click "Retake the course" - that resets course progress.
     log(f"selecting the lab lesson (matching {cfg['lesson_match']!r})")
-    picked = False
-    for selector in ("dcb-sh-content-title", "[class*=list-item-title]", "li"):
-        try:
-            page.locator(selector, has_text=cfg["lesson_match"]).first.click(timeout=12000)
-            picked = True
-            break
-        except Exception:
-            continue
-    if not picked:
+    if not poll(lambda: select_lab_lesson(page, cfg["lesson_match"]), 30, interval=0.3):
         # A late redirect to the sign-in page looks identical to a missing entry.
-        if not lms_signed_in(page):
+        if lms_state(page) == "out":
             raise Failure("Session expired. Run:  python refresh_lab.py --login")
-        dump(context, cfg, "no-lesson")
+        dump(context, "no-lesson")
         raise Failure(
             f"Could not find a syllabus entry matching {cfg['lesson_match']!r}. "
             "Check lesson_match in config.json."
         )
-    page.wait_for_timeout(4000)
 
     click_any(
         page,
         [r"retake the lesson", r"^retake$", r"start the lesson", r"launch"],
-        timeout=15000,
+        timeout=20000,
         required=True,
         what="the 'Retake the lesson' button",
     )
 
     log("waiting for the lab to hand over a workspace URL (a few minutes is normal)")
-    url = scan(context, WORKSPACE_RE, int(cfg["lab_wait_seconds"]), "workspace URL")
+    url = poll(lambda: find_workspace(context), int(cfg["lab_wait_seconds"]), interval=1,
+               label="the workspace URL")
     if not url:
-        dump(context, cfg, "no-workspace")
+        dump(context, "no-workspace")
         raise Failure(
             f"No workspace URL after {cfg['lab_wait_seconds']}s. The lab may be slow; "
             "raise lab_wait_seconds in config.json or retry."
@@ -309,35 +348,95 @@ def get_workspace(context, cfg):
     return url.rstrip("/")
 
 
-def get_token(context, cfg, workspace):
+def wait_for_workspace_session(context, workspace, timeout=240):
+    """Wait until the lab has actually signed us in to the workspace.
+
+    The lab performs a SAML handshake inside the Vocareum panel's iframe, which
+    sets a host-scoped session cookie. The workspace host appears on the page
+    seconds before that finishes, and navigating in between is served
+    login.html - which is why this waits for the cookie, not for the URL.
+    """
+    host = urlsplit(workspace).hostname
+
+    def session_cookie():
+        for cookie in context.cookies([workspace]):
+            if (cookie.get("domain") or "").lstrip(".") == host:
+                return cookie["name"]
+        return None
+
+    log("waiting for the lab to sign in to the workspace")
+    name = poll(session_cookie, 45, interval=0.5, label="the workspace sign-in")
+    if not name:
+        # Reloading the lab panel re-runs the handshake in its iframe.
+        log("  nudging the lab page")
+        for page in list(context.pages):
+            if "vocareum" in (page.url or ""):
+                try:
+                    page.reload(wait_until="domcontentloaded")
+                except Exception:
+                    pass
+        name = poll(session_cookie, timeout, interval=0.5, label="the workspace sign-in")
+    if not name:
+        dump(context, "no-workspace-session")
+        raise Failure(
+            "The lab never signed in to its workspace, so the gateway would just show a "
+            "login page. Retry, or run --headed to watch the lab start."
+        )
+    log(f"  signed in to the workspace ({name})")
+
+
+def open_gateway(context, cfg, workspace):
     page = context.new_page()
     page.goto(f"{workspace}/ml/ai-gateway", wait_until="domcontentloaded")
-    settle(page, pause=6000)
 
-    if at_login_screen(page):
-        dump(context, cfg, "workspace-login")
-        raise Failure(
-            "The workspace asked for a login. Run --login and, in that browser, open the "
-            "workspace URL once so its session is saved too."
-        )
+    def state():
+        if "login.html" in (page.url or ""):
+            return "login"
+        text = text_of(page, 2000).lower()
+        if "continue with sso" in text:
+            return "login"
+        if "ai gateway" in text or "coding agent" in text:
+            return "ready"
+        return None
+
+    if poll(state, 60, label="the AI Gateway page") == "login":
+        log("  the workspace asked for a sign-in; completing SSO")
+        click_any(page, [r"continue with sso"], timeout=6000)
+        if poll(state, 60, label="the AI Gateway page") != "ready":
+            dump(context, "workspace-login")
+            raise Failure(
+                "The workspace kept showing its login page. Run --login and open the lab's "
+                "workspace URL once in that window, then retry."
+            )
+    return page
+
+
+def find_token(page):
+    # Read text, not HTML: the key is split across syntax-highlighting spans.
+    for frame in list(page.frames):
+        found = TOKEN_RE.search(re.sub(r"\s+", "", text_of(frame, 2000)))
+        if found:
+            return found.group(0)
+    return None
+
+
+def get_token(context, cfg, workspace):
+    page = open_gateway(context, cfg, workspace)
 
     click_any(
         page,
         [r"integrate coding agents", r"agent integrations", r"coding agent"],
-        timeout=20000,
+        timeout=25000,
         required=True,
         what="the coding-agent integration panel",
     )
-    page.wait_for_timeout(2000)
 
     # Newer gateway UI leads with a one-line installer; the manual form with the
     # API-key button is behind this link. Older UI shows the form directly.
-    click_any(page, [r"or setup agent manually", r"set ?up agent manually"], timeout=8000)
-    page.wait_for_timeout(2000)
+    click_any(page, [r"or setup agent manually", r"set ?up agent manually"], timeout=5000)
 
-    choose_option(page, "Select an integration", "Claude Code CLI", required=False)
+    choose_option(page, "Select an integration", "Claude Code CLI", required=False, timeout=6000)
     choose_option(page, "Default Anthropic Model", cfg["model"])
-    page.wait_for_timeout(1000)
 
     click_any(
         page,
@@ -346,21 +445,14 @@ def get_token(context, cfg, workspace):
         required=True,
         what="the 'Generate API Key' button",
     )
-    page.wait_for_timeout(3000)
 
     # The key renders masked; this reveals it into the DOM.
-    for _ in range(3):
-        try:
-            page.locator('[data-testid="read-only-code-block_show-token-button"]').first.click(timeout=8000)
-            log("  revealed the key")
-            break
-        except Exception:
-            page.wait_for_timeout(3000)
+    if poll(lambda: try_click(page, '[data-testid="read-only-code-block_show-token-button"]'), 15):
+        log("  revealed the key")
 
-    # Read text, not HTML: the key is split across syntax-highlighting spans.
-    token = scan(context, TOKEN_RE, 90, "API key", as_text=True)
+    token = poll(lambda: find_token(page), 60, label="the API key")
     if not token:
-        dump(context, cfg, "no-token")
+        dump(context, "no-token")
         raise Failure("The API key never became readable. See the debug/ screenshots.")
     log(f"api key: {mask(token)}")
     return token
@@ -440,35 +532,52 @@ def cmd_login(cfg):
     with sync_playwright() as playwright:
         context = launch(playwright, cfg, headless=False)
         page = context.pages[0] if context.pages else context.new_page()
-        page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
+        try:
+            page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
+        except Exception:
+            pass
         print(
             "\n" + "=" * 72
             + "\n  Sign in in the browser window that just opened."
             "\n  Finish any MFA / one-time-code step there."
-            "\n  If a lab is already running, open its workspace URL in a tab too."
-            "\n  This exits on its own once it detects you are signed in.\n"
+            "\n  This exits on its own a few seconds after it sees you are signed in."
+            "\n  (Ctrl+C also works - your session is saved either way.)\n"
             + "=" * 72 + "\n",
             flush=True,
         )
-        deadline, streak = time.time() + 900, 0
-        ok = False
-        while time.time() < deadline:
-            try:
-                if not context.pages or all(p.is_closed() for p in context.pages):
+
+        def signed_in():
+            return any(lms_state(p) == "in" for p in context.pages if not p.is_closed())
+
+        deadline, streak, ok, announced = time.time() + 900, 0, False, time.time()
+        try:
+            while time.time() < deadline:
+                if not [p for p in context.pages if not p.is_closed()]:
+                    log("the browser window was closed")
                     break
-                streak = streak + 1 if lms_signed_in(page, attempts=1) else 0
+                streak = streak + 1 if signed_in() else 0
                 if streak >= 2:
                     ok = True
                     break
+                if time.time() - announced > 30:
+                    log(f"still waiting for sign-in... {int(deadline - time.time())}s left")
+                    announced = time.time()
+                time.sleep(1.5)
+        except KeyboardInterrupt:
+            log("interrupted - checking whether the sign-in completed")
+            ok = signed_in()
+        finally:
+            # Closing flushes the session to browser-profile/.
+            try:
+                context.close()
             except Exception:
-                streak = 0
-            time.sleep(3)
-        try:
-            context.close()
-        except Exception:
-            pass
-        log("session saved" if ok else "no completed sign-in detected - try again")
-        return 0 if ok else 1
+                pass
+
+    if ok:
+        log("signed in - session saved")
+        return 0
+    log("no completed sign-in detected - run --check to confirm, or try --login again")
+    return 1
 
 
 def cmd_check(cfg):
@@ -479,8 +588,7 @@ def cmd_check(cfg):
         try:
             page = context.pages[0] if context.pages else context.new_page()
             page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
-            settle(page)
-            ok = lms_signed_in(page)
+            ok = wait_lms_state(page, timeout=30) == "in"
             log("session is valid" if ok else "session is EXPIRED - run --login")
             return 0 if ok else 1
         finally:
@@ -492,10 +600,12 @@ def run_once(cfg, args):
 
     with sync_playwright() as playwright:
         context = launch(playwright, cfg, headless=not args.headed)
-        context.on("page", lambda pg: log(f"  new tab opened"))
         try:
-            workspace = args.gateway_only or get_workspace(context, cfg)
-            workspace = workspace.rstrip("/")
+            if args.gateway_only:
+                workspace = args.gateway_only.rstrip("/")
+            else:
+                workspace = get_workspace(context, cfg)
+                wait_for_workspace_session(context, workspace)
             token = get_token(context, cfg, workspace)
         finally:
             try:
