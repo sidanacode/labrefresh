@@ -45,11 +45,13 @@ python refresh_lab.py --login
 ```
 
 A browser window opens. Sign in normally — **including any SSO redirect or emailed one-time
-code**. The script watches every tab and exits by itself a few seconds after it sees you are
-signed in. Your session is saved in `browser-profile/`, so later runs need no password.
+code**. The script exits by itself a few seconds later. It decides you are done by watching
+for the LMS session cookie rather than by reading the page, because SSO can hand you back on
+any page and none of them reliably say "signed in". Your session is saved in
+`browser-profile/`, so later runs need no password.
 
-> Pressing Ctrl+C is also fine — it checks whether the sign-in completed and saves the session
-> either way.
+> **Closing the browser window once you have signed in is fine** — the cookie has already been
+> written, so the script reports success and exits. Ctrl+C works the same way.
 
 ## Everyday use
 
@@ -76,7 +78,7 @@ key mid-session.
 | --- | --- |
 | `lesson_url` | **Required.** The lesson that launches the lab. |
 | `lesson_match` | Text identifying the lab lesson in the syllabus list. Default `"Lab Environment"`. Change it if your lesson is named differently. |
-| `model` | Model to select in the gateway, e.g. `system.ai.claude-opus-5`. Must appear in that dropdown. |
+| `model` | Model to select in the gateway, e.g. `system.ai.claude-opus-5-5`. Must appear in that dropdown. |
 | `settings_path` | File to update. Default `~/.claude/settings.json`. |
 | `profile_dir` | Where the browser session is stored. |
 | `lab_wait_seconds` | How long to wait for the workspace URL. Raise it if your lab is slow. |
@@ -96,7 +98,9 @@ The script only replaces the keys it manages (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE
    until that lesson is selected.
 4. Clicks **Retake the lesson**, which opens the lab provider in a new tab.
 5. Scans every open tab for a `https://dbc-....cloud.databricks.com` address, so it continues
-   the moment the lab is ready instead of sleeping a fixed time.
+   the moment the lab is ready instead of sleeping a fixed time. The lab page also references
+   its **data plane** (`dbc-dp-<digits>.cloud.databricks.com`), which looks almost identical
+   but is not a workspace — the pattern excludes that prefix deliberately.
 6. Waits for the lab to finish signing in to that workspace. The lab does this with a SAML
    handshake inside the Vocareum panel's iframe, which sets a session cookie scoped to the
    lab's hostname. The hostname is readable on the page several seconds *before* the handshake
@@ -149,6 +153,12 @@ new hostname.
 
 **`No workspace URL after ...s`**
 The lab was still provisioning. Raise `lab_wait_seconds`, or just run it again.
+
+**`... is not a workspace - Databricks answered 'No workspace found'`**
+The workspace URL was misread — almost always the lab's data-plane host
+(`dbc-dp-<digits>.cloud.databricks.com`) being picked up instead of the workspace itself. The
+run stops before touching your settings, so just retry. If it repeats, `WORKSPACE_RE` in
+`refresh_lab.py` needs widening for whatever new host shape the lab is using.
 
 **The page seems blank / nothing is found**
 Some LMS pages render nothing under Playwright's old headless shell. This script already

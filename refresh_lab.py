@@ -27,7 +27,7 @@ CONFIG_PATH = HERE / "config.json"
 DEFAULTS = {
     "lesson_url": "",
     "lesson_match": "Lab Environment",
-    "model": "system.ai.claude-opus-5",
+    "model": "system.ai.claude-opus-5-5",
     "settings_path": "~/.claude/settings.json",
     "profile_dir": "browser-profile",
     "lab_wait_seconds": 900,
@@ -35,11 +35,26 @@ DEFAULTS = {
     "extra_env": {},
 }
 
-WORKSPACE_RE = re.compile(r"https://[a-z0-9-]*dbc-[a-z0-9-]+\.cloud\.databricks\.com")
+# The lab's workspace is a control-plane host (dbc-<id>.cloud.databricks.com). The
+# same page also references its data plane (dbc-dp-<digits>.cloud.databricks.com),
+# which answers every path with "No workspace found" - so that prefix must not match.
+WORKSPACE_RE = re.compile(
+    r"https://(?![a-z0-9-]*dbc-dp-)[a-z0-9-]*dbc-[a-z0-9-]+\.cloud\.databricks\.com", re.I
+)
 TOKEN_RE = re.compile(r"\bdapi[0-9a-f]{20,64}\b")
 SIGNIN_RE = re.compile(r"/learn/signin|login\.html|/saml|/oauth", re.I)
 
 LOGGED_IN_MARKERS = ("user menu", "my courses", "syllabus", "course completed", "retake")
+
+# Docebo sets this only once the OAuth sign-in completes, which makes it a better
+# signal than page text: it survives whatever page SSO redirects to, and it is
+# still readable after the user has closed the browser window.
+LMS_AUTH_COOKIE = "hydra_access_token"
+
+# These turn up on a workspace host before anyone has signed in (Cloudflare and
+# Databricks routing set them on the first request), so they say nothing about
+# whether the lab's SAML handshake has finished.
+NON_SESSION_COOKIES = {"__cf_bm", "primary_domain", "optanonconsent", "optanonalertboxclosed"}
 
 
 class Failure(Exception):
@@ -148,6 +163,15 @@ def text_of(target, timeout=1500):
         return ""
 
 
+def all_text(page):
+    """Visible text of a page and its iframes - the LMS renders lessons in one."""
+    try:
+        frames = page.frames[1:7]
+    except Exception:
+        frames = []
+    return "\n".join([text_of(page)] + [text_of(frame, 600) for frame in frames])
+
+
 def try_click(target, selector, timeout=1000):
     try:
         target.locator(selector).first.click(timeout=timeout)
@@ -241,13 +265,15 @@ def lms_state(page):
     try:
         if page.is_closed():
             return "unknown"
+        text = all_text(page).lower()
+        if any(marker in text for marker in LOGGED_IN_MARKERS):
+            # A positive marker outranks both a leftover SSO widget elsewhere in the
+            # DOM and a sign-in-shaped URL: SSO hands us back on an /oauth callback
+            # path that is already signed in.
+            return "in"
         if SIGNIN_RE.search(page.url):
             return "out"
-        text = text_of(page).lower()
-        if any(marker in text for marker in LOGGED_IN_MARKERS):
-            # A positive marker outranks a leftover SSO widget elsewhere in the DOM.
-            return "in"
-        if "continue with sso" in text or page.locator("input[type=password]").count():
+        if "continue with sso" in text or page.locator("input[type=password]:visible").count():
             return "out"
     except Exception:
         pass
@@ -360,8 +386,11 @@ def wait_for_workspace_session(context, workspace, timeout=240):
 
     def session_cookie():
         for cookie in context.cookies([workspace]):
+            name = cookie.get("name") or ""
+            if name.lower() in NON_SESSION_COOKIES:
+                continue
             if (cookie.get("domain") or "").lstrip(".") == host:
-                return cookie["name"]
+                return name
         return None
 
     log("waiting for the lab to sign in to the workspace")
@@ -390,18 +419,31 @@ def open_gateway(context, cfg, workspace):
     page.goto(f"{workspace}/ml/ai-gateway", wait_until="domcontentloaded")
 
     def state():
+        text = text_of(page, 2000).lower()
+        # Checked ahead of the URL, because Databricks serves this *as* login.html.
+        if "no workspace found" in text:
+            return "missing"
         if "login.html" in (page.url or ""):
             return "login"
-        text = text_of(page, 2000).lower()
-        if "continue with sso" in text:
+        if "continue with sso" in text or ("log in" in text and "continue" in text):
             return "login"
         if "ai gateway" in text or "coding agent" in text:
             return "ready"
         return None
 
-    if poll(state, 60, label="the AI Gateway page") == "login":
+    seen = poll(state, 60, label="the AI Gateway page")
+    if seen == "missing":
+        dump(context, "no-workspace-host")
+        raise Failure(
+            f"{workspace} is not a workspace - Databricks answered 'No workspace "
+            "found'. The lab's workspace URL was misread (its data-plane host looks "
+            "almost identical), so nothing was changed. Retry."
+        )
+    if seen == "login":
         log("  the workspace asked for a sign-in; completing SSO")
-        click_any(page, [r"continue with sso"], timeout=6000)
+        # Older workspaces say "Continue with SSO"; newer ones show "Log in" with a
+        # plain "Continue" button. Both hand off to the lab's SAML sign-in.
+        click_any(page, [r"continue with sso", r"^continue$"], timeout=6000)
         if poll(state, 60, label="the AI Gateway page") != "ready":
             dump(context, "workspace-login")
             raise Failure(
@@ -415,6 +457,17 @@ def find_token(page):
     # Read text, not HTML: the key is split across syntax-highlighting spans.
     for frame in list(page.frames):
         found = TOKEN_RE.search(re.sub(r"\s+", "", text_of(frame, 2000)))
+        if found:
+            return found.group(0)
+    # Fallback for when the reveal button could not be clicked: the value is
+    # sometimes in the DOM while the UI still renders it as bullets. Dropping the
+    # tags rejoins a key split across highlighting spans.
+    for frame in list(page.frames):
+        try:
+            markup = re.sub(r"<[^>]+>|\s+", "", frame.content())
+        except Exception:
+            continue
+        found = TOKEN_RE.search(markup)
         if found:
             return found.group(0)
     return None
@@ -446,8 +499,17 @@ def get_token(context, cfg, workspace):
         what="the 'Generate API Key' button",
     )
 
-    # The key renders masked; this reveals it into the DOM.
-    if poll(lambda: try_click(page, '[data-testid="read-only-code-block_show-token-button"]'), 15):
+    # The key renders masked; these reveal it into the DOM. The data-testid is the
+    # reliable one where it exists - the aria-label variants are scoped to the dialog
+    # so that a near-miss cannot click something else on the page.
+    reveal = (
+        '[data-testid="read-only-code-block_show-token-button"]',
+        '[data-testid*="show-token"]',
+        '[role=dialog] button[aria-label*="show" i]',
+        '[role=dialog] button[aria-label*="reveal" i]',
+        '[role=dialog] button[aria-label*="visib" i]',
+    )
+    if poll(lambda: any(try_click(page, sel) for sel in reveal), 15):
         log("  revealed the key")
 
     token = poll(lambda: find_token(page), 60, label="the API key")
@@ -546,21 +608,49 @@ def cmd_login(cfg):
             flush=True,
         )
 
+        def open_pages():
+            return [p for p in context.pages if not p.is_closed()]
+
+        def cookie_names():
+            try:
+                return {c.get("name") for c in context.cookies()}
+            except Exception:
+                return set()
+
+        # Whatever is already in the jar belongs to the old session, so only a
+        # cookie that turns up later proves *this* sign-in went through.
+        before, seen_cookie = cookie_names(), False
+
         def signed_in():
-            return any(lms_state(p) == "in" for p in context.pages if not p.is_closed())
+            nonlocal seen_cookie
+            if LMS_AUTH_COOKIE in cookie_names() - before:
+                seen_cookie = True  # sticky: outlives the browser window
+            states = [lms_state(p) for p in open_pages()]
+            if "in" in states:
+                return True
+            if "out" in states:
+                return False  # a sign-in form is still on screen
+            # SSO can land on any page, and none of the markers are guaranteed
+            # there - the cookie is what actually settles it.
+            return seen_cookie
 
         deadline, streak, ok, announced = time.time() + 900, 0, False, time.time()
         try:
             while time.time() < deadline:
-                if not [p for p in context.pages if not p.is_closed()]:
-                    log("the browser window was closed")
-                    break
                 streak = streak + 1 if signed_in() else 0
                 if streak >= 2:
                     ok = True
                     break
+                if not open_pages():
+                    # Closing the window is how most people finish, so decide from
+                    # the cookie instead of calling it a failure.
+                    log("the browser window was closed")
+                    ok = seen_cookie
+                    break
                 if time.time() - announced > 30:
-                    log(f"still waiting for sign-in... {int(deadline - time.time())}s left")
+                    at = open_pages()[0].url[:70] if open_pages() else "no window"
+                    log(f"still waiting for sign-in... {int(deadline - time.time())}s "
+                        f"left [cookie={'yes' if seen_cookie else 'no'}] {at}")
                     announced = time.time()
                 time.sleep(1.5)
         except KeyboardInterrupt:
