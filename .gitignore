@@ -11,3 +11,6 @@ __pycache__/
 *.pyc
 *.bak
 *.tmp
+
+# Local snapshots of this folder can include config.json
+*.zip

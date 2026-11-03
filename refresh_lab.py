@@ -42,6 +42,8 @@ WORKSPACE_RE = re.compile(
     r"https://(?![a-z0-9-]*dbc-dp-)[a-z0-9-]*dbc-[a-z0-9-]+\.cloud\.databricks\.com", re.I
 )
 TOKEN_RE = re.compile(r"\bdapi[0-9a-f]{20,64}\b")
+# The lab panel's "Databricks Workspace" link: Vocareum's IdP-initiated SAML sign-in.
+LAB_SIGNIN_RE = re.compile(r"https://labs\.vocareum\.com/idp/databricks\.php\?id=[^\s\"'<>]+", re.I)
 SIGNIN_RE = re.compile(r"/learn/signin|login\.html|/saml|/oauth", re.I)
 
 LOGGED_IN_MARKERS = ("user menu", "my courses", "syllabus", "course completed", "retake")
@@ -247,6 +249,15 @@ def choose_option(page, label, value, required=True, timeout=15000):
     return False
 
 
+def clear_debug():
+    """Drop the last run's screenshots: they go stale, pile up, and can hold keys."""
+    for old in (HERE / "debug").glob("*.png"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+
+
 def dump(context, tag):
     out = HERE / "debug"
     out.mkdir(exist_ok=True)
@@ -336,30 +347,31 @@ def find_workspace(context):
 def get_workspace(context, cfg):
     page = open_lesson(context, cfg)
 
-    for label in dict.fromkeys([cfg["cookie_choice"], "Reject All", "Accept All"]):
-        if label and click_any(page, [re.escape(label)], timeout=2500):
-            break
+    labels = [cfg["cookie_choice"], "Reject All", "Accept All"]
+    click_any(page, [re.escape(label) for label in dict.fromkeys(labels) if label], timeout=2500)
 
     # The retake control only renders once the lab lesson is selected in the
     # syllabus. Never click "Retake the course" - that resets course progress.
     log(f"selecting the lab lesson (matching {cfg['lesson_match']!r})")
-    if not poll(lambda: select_lab_lesson(page, cfg["lesson_match"]), 30, interval=0.3):
-        # A late redirect to the sign-in page looks identical to a missing entry.
-        if lms_state(page) == "out":
-            raise Failure("Session expired. Run:  python refresh_lab.py --login")
-        dump(context, "no-lesson")
-        raise Failure(
-            f"Could not find a syllabus entry matching {cfg['lesson_match']!r}. "
-            "Check lesson_match in config.json."
-        )
-
-    click_any(
-        page,
-        [r"retake the lesson", r"^retake$", r"start the lesson", r"launch"],
-        timeout=20000,
-        required=True,
-        what="the 'Retake the lesson' button",
-    )
+    retake = [r"retake the lesson", r"^retake$", r"start the lesson", r"launch"]
+    for _ in range(2):
+        if not poll(lambda: select_lab_lesson(page, cfg["lesson_match"]), 30, interval=0.3):
+            # A late redirect to the sign-in page looks identical to a missing entry.
+            if lms_state(page) == "out":
+                raise Failure("Session expired. Run:  python refresh_lab.py --login")
+            dump(context, "no-lesson")
+            raise Failure(
+                f"Could not find a syllabus entry matching {cfg['lesson_match']!r}. "
+                "Check lesson_match in config.json."
+            )
+        # The button shows within ~2s of a click that registered; a click that
+        # landed before the page was interactive is cheaper to redo than to wait out.
+        if click_any(page, retake, timeout=10000):
+            break
+        log("  no 'Retake the lesson' button yet; selecting the lesson again")
+    else:
+        dump(context, "no-retake")
+        raise Failure("Could not find the 'Retake the lesson' button on the page.")
 
     log("waiting for the lab to hand over a workspace URL (a few minutes is normal)")
     url = poll(lambda: find_workspace(context), int(cfg["lab_wait_seconds"]), interval=1,
@@ -374,54 +386,73 @@ def get_workspace(context, cfg):
     return url.rstrip("/")
 
 
-def wait_for_workspace_session(context, workspace, timeout=240):
-    """Wait until the lab has actually signed us in to the workspace.
-
-    The lab performs a SAML handshake inside the Vocareum panel's iframe, which
-    sets a host-scoped session cookie. The workspace host appears on the page
-    seconds before that finishes, and navigating in between is served
-    login.html - which is why this waits for the cookie, not for the URL.
-    """
-    host = urlsplit(workspace).hostname
-
-    def session_cookie():
-        for cookie in context.cookies([workspace]):
-            name = cookie.get("name") or ""
-            if name.lower() in NON_SESSION_COOKIES:
-                continue
-            if (cookie.get("domain") or "").lstrip(".") == host:
-                return name
-        return None
-
-    log("waiting for the lab to sign in to the workspace")
-    name = poll(session_cookie, 45, interval=0.5, label="the workspace sign-in")
-    if not name:
-        # Reloading the lab panel re-runs the handshake in its iframe.
-        log("  nudging the lab page")
-        for page in list(context.pages):
-            if "vocareum" in (page.url or ""):
+def find_lab_signin(context):
+    """The href of the lab panel's "Databricks Workspace" link, or None."""
+    for page in list(context.pages):
+        for frame in page.frames:
+            found = LAB_SIGNIN_RE.search(frame.url or "")
+            if not found:
                 try:
-                    page.reload(wait_until="domcontentloaded")
+                    found = LAB_SIGNIN_RE.search(frame.evaluate(
+                        "() => document.querySelector('a[href*=\"/idp/databricks.php\"]')?.href || ''"
+                    ))
                 except Exception:
-                    pass
-        name = poll(session_cookie, timeout, interval=0.5, label="the workspace sign-in")
-    if not name:
+                    continue
+            if found:
+                return found.group(0)
+    return None
+
+
+def session_cookies(context, workspace):
+    host = urlsplit(workspace).hostname
+    return {
+        (c.get("name"), c.get("value"))
+        for c in context.cookies([workspace])
+        if (c.get("name") or "").lower() not in NON_SESSION_COOKIES
+        and (c.get("domain") or "").lstrip(".") == host
+    }
+
+
+def sign_in_to_workspace(context, page, workspace):
+    """Sign in to the lab's workspace the way its "Databricks Workspace" link does.
+
+    The lab panel also signs in inside its own iframe, but that iframe is
+    cross-site, so its cookies never reach a top-level tab (and headless Chromium
+    blocks them outright). Opening the same IdP-initiated SAML link top-level
+    makes the session cookie first-party. Starting from the workspace's own
+    login page instead does not work: Vocareum answers that SP-initiated request
+    with "No workspace found".
+    """
+    link = poll(lambda: find_lab_signin(context), 30, label="the lab's workspace link")
+    if not link:
+        dump(context, "no-signin-link")
+        raise Failure("The lab panel never showed its 'Databricks Workspace' link. Retry.")
+
+    # The profile keeps DBAUTH from earlier labs on this same host, so only a
+    # cookie that changes from here on proves this sign-in worked.
+    stale = session_cookies(context, workspace)
+    log("signing in to the workspace through the lab")
+    try:
+        page.goto(link, wait_until="domcontentloaded")
+    except Exception:
+        pass  # the IdP page auto-posts onward and can interrupt its own load
+    if not poll(lambda: session_cookies(context, workspace) - stale, 90, label="the workspace sign-in"):
         dump(context, "no-workspace-session")
         raise Failure(
             "The lab never signed in to its workspace, so the gateway would just show a "
             "login page. Retry, or run --headed to watch the lab start."
         )
-    log(f"  signed in to the workspace ({name})")
+    log("  signed in to the workspace")
 
 
-def open_gateway(context, cfg, workspace):
-    page = context.new_page()
+def open_gateway(context, page, workspace):
     page.goto(f"{workspace}/ml/ai-gateway", wait_until="domcontentloaded")
+    host = urlsplit(workspace).hostname
 
     def state():
         text = text_of(page, 2000).lower()
         # Checked ahead of the URL, because Databricks serves this *as* login.html.
-        if "no workspace found" in text:
+        if "no workspace found" in text and urlsplit(page.url).hostname == host:
             return "missing"
         if "login.html" in (page.url or ""):
             return "login"
@@ -439,17 +470,14 @@ def open_gateway(context, cfg, workspace):
             "found'. The lab's workspace URL was misread (its data-plane host looks "
             "almost identical), so nothing was changed. Retry."
         )
-    if seen == "login":
-        log("  the workspace asked for a sign-in; completing SSO")
-        # Older workspaces say "Continue with SSO"; newer ones show "Log in" with a
-        # plain "Continue" button. Both hand off to the lab's SAML sign-in.
-        click_any(page, [r"continue with sso", r"^continue$"], timeout=6000)
-        if poll(state, 60, label="the AI Gateway page") != "ready":
-            dump(context, "workspace-login")
-            raise Failure(
-                "The workspace kept showing its login page. Run --login and open the lab's "
-                "workspace URL once in that window, then retry."
-            )
+    if seen != "ready":
+        dump(context, "workspace-login")
+        raise Failure(
+            "The workspace showed its login page instead of the AI Gateway. With "
+            "--gateway-only that means its session expired: run without it."
+            if seen == "login" else
+            "The AI Gateway page never loaded. Retry, or run --headed to watch it."
+        )
     return page
 
 
@@ -473,8 +501,8 @@ def find_token(page):
     return None
 
 
-def get_token(context, cfg, workspace):
-    page = open_gateway(context, cfg, workspace)
+def get_token(context, cfg, page, workspace):
+    open_gateway(context, page, workspace)
 
     click_any(
         page,
@@ -693,10 +721,12 @@ def run_once(cfg, args):
         try:
             if args.gateway_only:
                 workspace = args.gateway_only.rstrip("/")
+                page = context.new_page()
             else:
                 workspace = get_workspace(context, cfg)
-                wait_for_workspace_session(context, workspace)
-            token = get_token(context, cfg, workspace)
+                page = context.new_page()
+                sign_in_to_workspace(context, page, workspace)
+            token = get_token(context, cfg, page, workspace)
         finally:
             try:
                 context.close()
@@ -726,6 +756,7 @@ def main():
         if args.check:
             return cmd_check(cfg)
 
+        clear_debug()
         last = None
         for attempt in range(1, args.retries + 2):
             try:

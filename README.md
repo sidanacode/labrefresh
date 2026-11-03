@@ -8,7 +8,7 @@ means repeating the same click-path by hand:
 > **AI Gateway** → *Integrate coding agents* → pick Claude Code CLI + a model → *Generate API
 > Key* → paste the key into `~/.claude/settings.json`
 
-This script does all of that in about two minutes, without a browser window in your face.
+This script does all of that in about a minute and a half, without a browser window in your face.
 
 ---
 
@@ -101,11 +101,12 @@ The script only replaces the keys it manages (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE
    the moment the lab is ready instead of sleeping a fixed time. The lab page also references
    its **data plane** (`dbc-dp-<digits>.cloud.databricks.com`), which looks almost identical
    but is not a workspace — the pattern excludes that prefix deliberately.
-6. Waits for the lab to finish signing in to that workspace. The lab does this with a SAML
-   handshake inside the Vocareum panel's iframe, which sets a session cookie scoped to the
-   lab's hostname. The hostname is readable on the page several seconds *before* the handshake
-   completes, and anything that navigates in between is served `login.html` — so this waits for
-   the cookie rather than for the URL.
+6. Signs in to that workspace by opening the lab panel's **Databricks Workspace** link
+   (`labs.vocareum.com/idp/databricks.php?id=...`) in its own tab, and waits for the
+   workspace to set a *new* session cookie. The lab also signs in inside its panel iframe, but
+   that iframe is cross-site, so its cookie never reaches a normal tab (headless Chromium
+   blocks it outright). And the profile keeps an old `DBAUTH` cookie from earlier labs on the
+   same host, which is why only a cookie that changes during this run counts.
 7. Opens `<workspace>/ml/ai-gateway`, opens the integration panel, selects Claude Code CLI and
    your model, clicks **Generate API Key**, then clicks the reveal button (the key is shown
    masked) and reads it.
@@ -121,7 +122,8 @@ run until the LMS expires them — in practice under a day, so expect to re-run 
 - **`browser-profile/` is a credential.** It holds your signed-in session. Never commit,
   copy, or share it. Anyone with that folder is you, on those sites.
 - **`debug/` can contain live API keys.** The script writes screenshots there only when a step
-  fails. Delete them once you have fixed the problem.
+  fails, and clears the previous run's screenshots when a new refresh starts. Delete them
+  yourself once you have fixed the problem.
 - The API key is masked in all normal output, and in `--dry-run` output.
 - Everything stays on your machine; nothing is uploaded anywhere.
 
@@ -146,10 +148,15 @@ The gateway UI changed, or the workspace does not offer coding-agent integration
 `--headed` to watch, and check `debug/`.
 
 **`The lab never signed in to its workspace`**
-The lab started but its workspace SSO handshake never finished, so the gateway would only show
-a login page. Retry, or run `--headed` to watch the lab start. Signing in by hand does not help
-here: the workspace session cookie is scoped to the lab's hostname, and every relaunch gets a
-new hostname.
+Opening the lab's **Databricks Workspace** link did not produce a new workspace session, so the
+gateway would only show a login page. Retry, or run `--headed` to watch. Clicking *Continue
+with SSO* on the workspace login page does not help: Vocareum answers a sign-in started from
+the workspace side with "No workspace found" — it only accepts the sign-in started from the lab
+panel's link.
+
+**`The workspace showed its login page instead of the AI Gateway`**
+With `--gateway-only`, the saved workspace session has expired — run without
+`--gateway-only` so the lab signs you in again. Without it, retry.
 
 **`No workspace URL after ...s`**
 The lab was still provisioning. Raise `lab_wait_seconds`, or just run it again.
