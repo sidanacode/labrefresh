@@ -5,8 +5,8 @@ few hours. If you use the lab's **AI Gateway** as the backend for Claude Code, e
 means repeating the same click-path by hand:
 
 > open the course → open the lab lesson → *Retake the lesson* → wait for the workspace URL →
-> **AI Gateway** → *Integrate coding agents* → pick Claude Code CLI + a model → *Generate API
-> Key* → paste the key into `~/.claude/settings.json`
+> **AI Gateway** → **Unity Gateway** → the model's page → *cURL* tab → *Generate Access Token*
+> → dig the (masked) key out → paste it into `~/.claude/settings.json`
 
 This script does all of that in about a minute and a half, without a browser window in your face.
 
@@ -16,7 +16,7 @@ This script does all of that in about a minute and a half, without a browser win
 
 - **Python 3.9+**
 - A course whose lab you are enrolled in and allowed to relaunch
-- A Databricks workspace that exposes **AI Gateway → Integrate coding agents**
+- A Databricks workspace whose **Unity Gateway** serves your model (e.g. `system.ai.claude-opus-5-5`)
 
 ## Setup (once)
 
@@ -78,7 +78,7 @@ key mid-session.
 | --- | --- |
 | `lesson_url` | **Required.** The lesson that launches the lab. |
 | `lesson_match` | Text identifying the lab lesson in the syllabus list. Default `"Lab Environment"`. Change it if your lesson is named differently. |
-| `model` | Model to select in the gateway, e.g. `system.ai.claude-opus-5-5`. Must appear in that dropdown. |
+| `model` | Full Unity Catalog name of the model, e.g. `system.ai.claude-opus-5-5` (the copy icon next to the name on its Unity Gateway page). It also picks the page: `<workspace>/explore/model-services/system/ai/claude-opus-5-5`. |
 | `settings_path` | File to update. Default `~/.claude/settings.json`. |
 | `profile_dir` | Where the browser session is stored. |
 | `lab_wait_seconds` | How long to wait for the workspace URL. Raise it if your lab is slow. |
@@ -107,9 +107,15 @@ The script only replaces the keys it manages (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE
    that iframe is cross-site, so its cookie never reaches a normal tab (headless Chromium
    blocks it outright). And the profile keeps an old `DBAUTH` cookie from earlier labs on the
    same host, which is why only a cookie that changes during this run counts.
-7. Opens `<workspace>/ml/ai-gateway`, opens the integration panel, selects Claude Code CLI and
-   your model, clicks **Generate API Key**, then clicks the reveal button (the key is shown
-   masked) and reads it.
+7. Opens the model's Unity Gateway page
+   (`<workspace>/explore/model-services/system/ai/<model>`), switches to the **cURL** tab and
+   clicks **Generate Access Token**. The UI only ever shows that key masked (`dapi•••dd16`, no
+   reveal button), so the script reads it from the response of the page's own
+   `POST /ajax-api/2.0/token/create` call instead of from the screen. (The *Coding agents* tab
+   is skipped: it now only offers the OAuth-based `ug` CLI, which needs no key.)
+   If the button cannot be found, the script makes that same API call itself, authenticated
+   with the browser session and the page's CSRF header; as a last resort it uses the snippet's
+   copy button and reads the clipboard (this overwrites your clipboard).
 8. Sends one tiny request to the gateway to prove the key works.
 9. Writes the settings file atomically, keeping a `.bak` of the old one.
 
@@ -143,9 +149,10 @@ script without the profile. Run `--login`.
 Your lab lesson has a different name. Set `lesson_match` to a distinctive part of its title as
 shown in the syllabus.
 
-**`Could not find the 'Generate API Key' button`**
-The gateway UI changed, or the workspace does not offer coding-agent integration. Run with
-`--headed` to watch, and check `debug/`.
+**`Could not get an access token from Unity Gateway`**
+The button, the token API, and the copy button all failed. Check that `model` is the exact
+name shown on the model's page, then run with `--headed` to watch, and check `debug/`.
+A `token API answered HTTP 403` line means the workspace forbids personal access tokens.
 
 **`The lab never signed in to its workspace`**
 Opening the lab's **Databricks Workspace** link did not produce a new workspace session, so the
@@ -154,7 +161,7 @@ with SSO* on the workspace login page does not help: Vocareum answers a sign-in 
 the workspace side with "No workspace found" — it only accepts the sign-in started from the lab
 panel's link.
 
-**`The workspace showed its login page instead of the AI Gateway`**
+**`The workspace showed its login page instead of Unity Gateway`**
 With `--gateway-only`, the saved workspace session has expired — run without
 `--gateway-only` so the lab signs you in again. Without it, retry.
 
@@ -179,6 +186,6 @@ Restart it. Environment variables from `settings.json` are read once at startup.
 
 - Every run mints a **new** Databricks personal access token. Old ones stay until they expire
   or you delete them in the workspace UI.
-- Built against the Partner Academy (Docebo) + Vocareum + Databricks AI Gateway flow as of
-  September 2026. These are third-party UIs; if one is redesigned, selectors may need updating.
+- Built against the Partner Academy (Docebo) + Vocareum + Databricks Unity Gateway flow as of
+  November 2026. Keys minted this way last 7 days. These are third-party UIs; if one is redesigned, selectors may need updating.
 - Only relaunch labs you are entitled to use, and follow your training provider's terms.

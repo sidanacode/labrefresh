@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -42,6 +42,8 @@ WORKSPACE_RE = re.compile(
     r"https://(?![a-z0-9-]*dbc-dp-)[a-z0-9-]*dbc-[a-z0-9-]+\.cloud\.databricks\.com", re.I
 )
 TOKEN_RE = re.compile(r"\bdapi[0-9a-f]{20,64}\b")
+# Same lifetime as keys the UI mints itself, so fallback keys behave alike.
+TOKEN_LIFETIME = 7 * 24 * 3600
 # The lab panel's "Databricks Workspace" link: Vocareum's IdP-initiated SAML sign-in.
 LAB_SIGNIN_RE = re.compile(r"https://labs\.vocareum\.com/idp/databricks\.php\?id=[^\s\"'<>]+", re.I)
 SIGNIN_RE = re.compile(r"/learn/signin|login\.html|/saml|/oauth", re.I)
@@ -174,14 +176,6 @@ def all_text(page):
     return "\n".join([text_of(page)] + [text_of(frame, 600) for frame in frames])
 
 
-def try_click(target, selector, timeout=1000):
-    try:
-        target.locator(selector).first.click(timeout=timeout)
-        return True
-    except Exception:
-        return False
-
-
 def click_any(page, patterns, timeout=8000, required=False, what=""):
     """Click the first of several possible controls.
 
@@ -211,41 +205,6 @@ def click_any(page, patterns, timeout=8000, required=False, what=""):
         return True
     if required:
         raise Failure(f"Could not find {what or patterns[0]} on the page.")
-    return False
-
-
-def choose_option(page, label, value, required=True, timeout=15000):
-    rx_label, rx_value = re.compile(label, re.I), re.compile(re.escape(value), re.I)
-
-    def attempt():
-        try:
-            page.get_by_label(rx_label).select_option(label=value, timeout=1500)
-            return True
-        except Exception:
-            pass
-        openers = (
-            page.get_by_role("combobox", name=rx_label),
-            page.get_by_label(rx_label),
-            page.locator(f"//*[contains(text(),'{label}')]/following::*[@role='combobox'][1]"),
-        )
-        for opener in openers:
-            try:
-                opener.first.click(timeout=1200)
-            except Exception:
-                continue
-            for option in (page.get_by_role("option", name=rx_value), page.get_by_text(rx_value)):
-                try:
-                    option.first.click(timeout=1500)
-                    return True
-                except Exception:
-                    continue
-        return None
-
-    if poll(attempt, timeout / 1000, interval=0.3):
-        log(f"  set {label} = {value}")
-        return True
-    if required:
-        raise Failure(f"Could not set '{label}' to '{value}'.")
     return False
 
 
@@ -445,9 +404,24 @@ def sign_in_to_workspace(context, page, workspace):
     log("  signed in to the workspace")
 
 
-def open_gateway(context, page, workspace):
-    page.goto(f"{workspace}/ml/ai-gateway", wait_until="domcontentloaded")
+def model_page_url(workspace, model):
+    """Unity Gateway's page for one model: system.ai.claude-opus-5-5 ->
+    <workspace>/explore/model-services/system/ai/claude-opus-5-5"""
+    parts = model.split(".")
+    if len(parts) != 3 or not all(parts):
+        raise Failure(
+            f"model {model!r} is not a Unity Catalog name like 'system.ai.claude-opus-5-5'. "
+            "Copy it from the model's page in Unity Gateway (the copy icon next to its name)."
+        )
+    return f"{workspace}/explore/model-services/" + "/".join(quote(p, safe="") for p in parts)
+
+
+def open_model_page(context, page, workspace, model):
+    """Open the model's Unity Gateway page. Returns the page, or None if it loaded
+    but not as expected (the token API fallback can still work then)."""
+    page.goto(model_page_url(workspace, model), wait_until="domcontentloaded")
     host = urlsplit(workspace).hostname
+    short = model.split(".")[-1].lower()
 
     def state():
         text = text_of(page, 2000).lower()
@@ -458,11 +432,13 @@ def open_gateway(context, page, workspace):
             return "login"
         if "continue with sso" in text or ("log in" in text and "continue" in text):
             return "login"
-        if "ai gateway" in text or "coding agent" in text:
+        if "use model" in text and short in text:
             return "ready"
         return None
 
-    seen = poll(state, 60, label="the AI Gateway page")
+    seen = poll(state, 60, label="the model's Unity Gateway page")
+    if seen == "ready":
+        return page
     if seen == "missing":
         dump(context, "no-workspace-host")
         raise Failure(
@@ -470,15 +446,65 @@ def open_gateway(context, page, workspace):
             "found'. The lab's workspace URL was misread (its data-plane host looks "
             "almost identical), so nothing was changed. Retry."
         )
-    if seen != "ready":
+    if seen == "login":
         dump(context, "workspace-login")
         raise Failure(
-            "The workspace showed its login page instead of the AI Gateway. With "
+            "The workspace showed its login page instead of Unity Gateway. With "
             "--gateway-only that means its session expired: run without it."
-            if seen == "login" else
-            "The AI Gateway page never loaded. Retry, or run --headed to watch it."
         )
-    return page
+    log("  the model page did not show 'Use model'; falling back to the token API")
+    return None
+
+
+def token_from_body(body):
+    try:
+        value = json.loads(body).get("token_value") or ""
+    except Exception:
+        value = ""
+    found = TOKEN_RE.search(value) or TOKEN_RE.search(body or "")
+    return found.group(0) if found else None
+
+
+def mint_via_api(page, headers):
+    """Mint a key the way the page's own button does: POST /ajax-api/2.0/token/create.
+
+    The web UI authenticates that call with its session cookie plus the
+    x-csrf-token header it sends on every request, which we copied off the wire.
+    """
+    if not headers.get("x-csrf-token"):
+        return None
+    try:
+        status, body = page.evaluate(
+            """async ([headers, body]) => {
+                const r = await fetch('/ajax-api/2.0/token/create', {
+                    method: 'POST', credentials: 'include',
+                    headers: Object.assign({'Content-Type': 'application/json'}, headers),
+                    body: JSON.stringify(body)});
+                return [r.status, await r.text()];
+            }""",
+            [headers, {"comment": "Claude Code (refresh_lab.py)", "lifetime_seconds": TOKEN_LIFETIME}],
+        )
+    except Exception as exc:
+        log(f"  token API call failed: {exc}")
+        return None
+    if status != 200:
+        log(f"  token API answered HTTP {status}")
+        return None
+    return token_from_body(body)
+
+
+def mint_via_clipboard(context, page, workspace):
+    """Last resort: the snippet's copy button puts the unmasked key on the
+    clipboard. This overwrites whatever was on your real clipboard."""
+    try:
+        context.grant_permissions(["clipboard-read", "clipboard-write"], origin=workspace)
+        page.locator('[data-testid="read-only-code-block_custom-action-button"], '
+                     '[data-testid*="copy-button"]').first.click(timeout=3000)
+        page.wait_for_timeout(600)
+        found = TOKEN_RE.search(page.evaluate("() => navigator.clipboard.readText()") or "")
+        return found.group(0) if found else None
+    except Exception:
+        return None
 
 
 def find_token(page):
@@ -502,48 +528,75 @@ def find_token(page):
 
 
 def get_token(context, cfg, page, workspace):
-    open_gateway(context, page, workspace)
+    """Mint a personal access token from the model's Unity Gateway page.
 
-    click_any(
-        page,
-        [r"integrate coding agents", r"agent integrations", r"coding agent"],
-        timeout=25000,
-        required=True,
-        what="the coding-agent integration panel",
-    )
+    The page's cURL tab has a "Generate Access Token" button that calls
+    /ajax-api/2.0/token/create and splices the key into the snippet - masked,
+    with no reveal button. So the key is read from that call's response rather
+    than from the screen. Fallbacks: the same API called directly, then the
+    snippet's copy button.
+    """
+    host = urlsplit(workspace).hostname
+    captured, headers = [], {}
 
-    # Newer gateway UI leads with a one-line installer; the manual form with the
-    # API-key button is behind this link. Older UI shows the form directly.
-    click_any(page, [r"or setup agent manually", r"set ?up agent manually"], timeout=5000)
+    def on_request(request):
+        if urlsplit(request.url).hostname == host:
+            for name in ("x-csrf-token", "x-databricks-org-id"):
+                value = request.headers.get(name)
+                if value:
+                    headers[name] = value
 
-    choose_option(page, "Select an integration", "Claude Code CLI", required=False, timeout=6000)
-    choose_option(page, "Default Anthropic Model", cfg["model"])
+    def on_response(response):
+        if "/2.0/token/create" in response.url and response.request.method == "POST":
+            try:
+                token = token_from_body(response.text())
+            except Exception:
+                token = None
+            if token:
+                captured.append(token)
 
-    click_any(
-        page,
-        [r"generate api key", r"generate key"],
-        timeout=20000,
-        required=True,
-        what="the 'Generate API Key' button",
-    )
+    context.on("request", on_request)
+    context.on("response", on_response)
+    try:
+        ready = open_model_page(context, page, workspace, cfg["model"])
+        token = None
+        if ready:
+            # The Coding agents tab now only offers the OAuth-based `ug` CLI; the
+            # key button lives on the cURL (and Python) tabs.
+            for tab in (r"^curl$", r"^python$"):
+                try:
+                    page.get_by_role("tab", name=re.compile(tab, re.I)).first.click(timeout=8000)
+                except Exception:
+                    continue
+                if click_any(page, [r"generate access token", r"generate (api )?key",
+                                    r"generate token"], timeout=8000):
+                    token = poll(lambda: captured[-1] if captured else find_token(page), 30,
+                                 label="the new access token")
+                    break
+            if token:
+                log("  read the key from the token-create response")
+        if not token:
+            poll(lambda: headers.get("x-csrf-token"), 15)
+            token = mint_via_api(page, headers)
+            if token:
+                log("  minted the key through the workspace token API")
+        if not token and ready:
+            token = mint_via_clipboard(context, page, workspace)
+            if token:
+                log("  read the key from the snippet's copy button")
+    finally:
+        for event, handler in (("request", on_request), ("response", on_response)):
+            try:
+                context.remove_listener(event, handler)
+            except Exception:
+                pass
 
-    # The key renders masked; these reveal it into the DOM. The data-testid is the
-    # reliable one where it exists - the aria-label variants are scoped to the dialog
-    # so that a near-miss cannot click something else on the page.
-    reveal = (
-        '[data-testid="read-only-code-block_show-token-button"]',
-        '[data-testid*="show-token"]',
-        '[role=dialog] button[aria-label*="show" i]',
-        '[role=dialog] button[aria-label*="reveal" i]',
-        '[role=dialog] button[aria-label*="visib" i]',
-    )
-    if poll(lambda: any(try_click(page, sel) for sel in reveal), 15):
-        log("  revealed the key")
-
-    token = poll(lambda: find_token(page), 60, label="the API key")
     if not token:
         dump(context, "no-token")
-        raise Failure("The API key never became readable. See the debug/ screenshots.")
+        raise Failure(
+            "Could not get an access token from Unity Gateway. Run with --headed to "
+            "watch, and see the debug/ screenshots."
+        )
     log(f"api key: {mask(token)}")
     return token
 
