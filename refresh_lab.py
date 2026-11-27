@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Re-provision a Databricks training lab and repoint Claude Code at the new workspace.
 
-  python refresh_lab.py --login    one-time interactive sign-in (visible browser)
+  python refresh_lab.py --login    interactive sign-in (visible browser), then a full refresh
+  python refresh_lab.py --login-only   sign in only
   python refresh_lab.py            full refresh, then patch the Claude Code settings file
   python refresh_lab.py --check    report whether the saved session is still valid
 
@@ -790,7 +791,10 @@ def run_once(cfg, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--login", action="store_true", help="one-time interactive sign-in")
+    parser.add_argument("--login", action="store_true",
+                        help="interactive sign-in, then run the refresh straight away")
+    parser.add_argument("--login-only", action="store_true",
+                        help="interactive sign-in only; do not refresh afterwards")
     parser.add_argument("--check", action="store_true", help="report whether the session is still valid")
     parser.add_argument("--gateway-only", metavar="URL", help="skip the LMS; use this workspace")
     parser.add_argument("--dry-run", action="store_true", help="do not write the settings file")
@@ -803,8 +807,14 @@ def main():
         require_playwright()
         cfg = load_config()
 
-        if args.login:
-            return cmd_login(cfg)
+        if args.login or args.login_only:
+            # cmd_login closes its browser before returning, which flushes the
+            # session to browser-profile/ - so the refresh below can reuse it.
+            status = cmd_login(cfg)
+            if status != 0 or args.login_only:
+                return status
+            log("starting the refresh with the new session")
+            time.sleep(3)  # let the closed browser release its profile lock
         require_session(cfg)
         if args.check:
             return cmd_check(cfg)

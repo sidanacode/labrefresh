@@ -45,13 +45,16 @@ python refresh_lab.py --login
 ```
 
 A browser window opens. Sign in normally — **including any SSO redirect or emailed one-time
-code**. The script exits by itself a few seconds later. It decides you are done by watching
+code**. A few seconds after you are signed in, the script closes the window, saves the
+session, and goes straight on to a full refresh — no second command needed. (Use
+`--login-only` if you just want to sign in.) It decides you are done by watching
 for the LMS session cookie rather than by reading the page, because SSO can hand you back on
 any page and none of them reliably say "signed in". Your session is saved in
 `browser-profile/`, so later runs need no password.
 
 > **Closing the browser window once you have signed in is fine** — the cookie has already been
-> written, so the script reports success and exits. Ctrl+C works the same way.
+> written, so the script carries on with the refresh. Ctrl+C at the sign-in step works the
+same way.
 
 ## Everyday use
 
@@ -67,7 +70,8 @@ key mid-session.
 | Command | What it does |
 | --- | --- |
 | `python refresh_lab.py --check` | Says whether your saved sign-in is still valid |
-| `python refresh_lab.py --login` | Sign in again after the session expires (observed: within a day) |
+| `python refresh_lab.py --login` | Sign in again after the session expires (observed: within a day), then refresh |
+| `python refresh_lab.py --login-only` | Sign in again without refreshing |
 | `python refresh_lab.py --dry-run` | Runs everything, prints the config, writes nothing |
 | `python refresh_lab.py --headed` | Shows the browser so you can watch it work |
 | `python refresh_lab.py --gateway-only https://dbc-xxxx.cloud.databricks.com` | Skips the course; just mints a key for a workspace you already have |
