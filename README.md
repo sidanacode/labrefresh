@@ -39,12 +39,10 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 `$env:REFRESH_HOURS=2; .\setup.ps1` changes the gap. `.\setup.ps1 -Uninstall` removes only the schedule. Python has to be on PATH (`py` or `python`).
 
-Set **`lesson_url`** in `config.json` to the lesson that launches your lab. Open that
-lesson in your normal browser and copy the address bar; it looks like:
-
-```
-https://partner-academy.databricks.com/learn/courses/3851/some-course/lessons/56277/some-lab-lesson
-```
+With `auto_course` left on, the refresh uses an enrolled course that has a lab. An ETL
+lab is preferred. If you are not already in one, it enrolls you in a free ETL course
+from the catalog that has a lab. Paid courses are left alone. Set `lesson_url` and
+`"auto_course": false` only when you want one specific lesson.
 
 Then sign in once.
 
@@ -116,7 +114,8 @@ On Windows, use `.\labrefresh.cmd` with the same flags.
 
 | Key | Meaning |
 | --- | --- |
-| `lesson_url` | **Required.** The lesson that launches the lab. |
+| `auto_course` | When true (the default), pick a course with a lab. Enrolls in a free ETL course when you are not already in one. |
+| `lesson_url` | Used when `auto_course` is false, and as a fallback if no enrolled lab is found. The chosen lesson is written back here. |
 | `lesson_match` | Text identifying the lab lesson in the syllabus list. Default `"Lab Environment"`. Change it if your lesson is named differently. |
 | `model` | Full Unity Catalog name of the model, e.g. `system.ai.claude-opus-5-5` (the copy icon next to the name on its Unity Gateway page). It also picks the page: `<workspace>/explore/model-services/system/ai/claude-opus-5-5`. |
 | `settings_path` | File to update. Default `~/.claude/settings.json`. |

@@ -30,6 +30,7 @@ STAMP_PATH = HERE / ".last-refresh"
 DEFAULTS = {
     "lesson_url": "",
     "lesson_match": "Lab Environment",
+    "auto_course": True,
     "model": "system.ai.claude-opus-5-5",
     "settings_path": "~/.claude/settings.json",
     "profile_dir": "browser-profile",
@@ -37,6 +38,20 @@ DEFAULTS = {
     "cookie_choice": "Reject All",
     "extra_env": {},
 }
+
+ENROLLMENTS_URL = "https://partner-academy.databricks.com/learn/mycourses"
+CATALOG_ETL_URL = "https://partner-academy.databricks.com/learn/catalog?ctldoc-catalog-0=se-ETL"
+ACADEMY_ORIGIN = "https://partner-academy.databricks.com"
+# Higher wins. An ETL lab beats a generic one; any open lab beats none.
+COURSE_PREFERENCE = (
+    ("etl", 50),
+    ("data engineering", 40),
+    ("spark", 30),
+    ("pipeline", 25),
+    ("lakeflow", 25),
+    ("declarative", 20),
+    ("data preparation", 10),
+)
 
 # The lab's workspace is a control-plane host (dbc-<id>.cloud.databricks.com). The
 # same page also references its data plane (dbc-dp-<digits>.cloud.databricks.com),
@@ -131,11 +146,13 @@ def load_config():
             cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
         except json.JSONDecodeError as exc:
             raise Failure(f"{CONFIG_PATH.name} is not valid JSON: {exc}")
-    if not cfg["lesson_url"]:
+    cfg["auto_course"] = bool(cfg.get("auto_course", True))
+    if _placeholder_lesson(cfg["lesson_url"]):
+        cfg["lesson_url"] = ""
+    if not cfg["lesson_url"] and not cfg["auto_course"]:
         raise Failure(
             "No lesson_url configured.\n"
-            "  1. copy config.example.json to config.json\n"
-            "  2. set lesson_url to the course lesson that launches your lab"
+            "Leave auto_course true to pick an enrolled lab, or set lesson_url yourself."
         )
     cfg["profile_path"] = (HERE / str(cfg["profile_dir"])).resolve()
     cfg["settings_file"] = Path(os.path.expanduser(str(cfg["settings_path"])))
@@ -309,6 +326,268 @@ def wait_lms_state(page, timeout=45, label="the lesson page"):
     return poll(decided, timeout, label=label) or "unknown"
 
 
+def _placeholder_lesson(url):
+    text = str(url or "")
+    return not text or "your-course" in text or "/courses/0000/" in text
+
+
+def _academy_url(href):
+    href = (href or "").split("?")[0]
+    if href.startswith("http"):
+        return href
+    if href.startswith("/"):
+        return ACADEMY_ORIGIN + href
+    return ""
+
+
+def _course_score(title, lesson):
+    blob = f"{title} {lesson}".lower()
+    return sum(weight for word, weight in COURSE_PREFERENCE if word in blob)
+
+
+def _remember_lesson(cfg):
+    """Keep the chosen lesson so the next run can show it, and fall back to it."""
+    data = {}
+    if CONFIG_PATH.exists():
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            data = {}
+    data["lesson_url"] = cfg["lesson_url"]
+    data["lesson_match"] = cfg["lesson_match"]
+    data["auto_course"] = True
+    temp = CONFIG_PATH.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(data, indent=4) + "\n", encoding="utf-8")
+    os.replace(temp, CONFIG_PATH)
+
+
+def _course_state(page):
+    """'blocked', 'lab', 'none', or None while the syllabus is still loading.
+
+    The academy shell appears before the syllabus, so a non-empty page is not
+    enough to decide that the course has no lab.
+    """
+    text = all_text(page)
+    if not text.strip():
+        return None
+    low = text.lower()
+    if "course not available" in low or "you cannot access this course" in low:
+        return "blocked"
+    if "lab environment" in low:
+        return "lab"
+    if "course syllabus" in low or "\nsyllabus\n" in f"\n{low}\n" or " lessons" in low:
+        return "none"
+    return None
+
+
+def _open_lab_lesson(page):
+    """Click the Lab Environment syllabus row and return its lesson URL.
+
+    The row's parent also contains 'Accessing Vocareum Labs', so the click has to
+    land on the short title itself. Only a URL with lab-environment is a lab.
+    """
+    state = poll(lambda: _course_state(page), 12, interval=0.4)
+    if state != "lab":
+        return None
+    title = ""
+    try:
+        title = page.evaluate(
+            """() => {
+                const nodes = [...document.querySelectorAll('a, span, div, p, li, h1, h2, h3, h4')];
+                const hits = nodes.map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim())
+                    .filter(t => /lab environment/i.test(t) && t.length < 140);
+                hits.sort((a, b) => a.length - b.length);
+                return hits[0] || '';
+            }"""
+        )
+    except Exception:
+        title = ""
+    if not title:
+        return None
+    try:
+        page.get_by_text(title, exact=True).first.click(timeout=4000)
+    except Exception:
+        return None
+    deadline = time.time() + 8
+    while time.time() < deadline:
+        url = (page.url or "").split("?")[0]
+        if re.search(r"/lessons/\d+", url) and "lab-environment" in url:
+            return url
+        time.sleep(0.3)
+    return None
+
+
+def _enrolled_labs(page):
+    page.goto(ENROLLMENTS_URL, wait_until="domcontentloaded")
+    if wait_lms_state(page, timeout=30) == "out":
+        raise Failure("Session expired. Run:  ./labrefresh --login")
+
+    def listed():
+        try:
+            rows = page.evaluate(
+                """() => [...document.querySelectorAll('a')].map(e => ({
+                    t: (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 160),
+                    h: e.getAttribute('href') || ''
+                })).filter(x => /\\/learn\\/course\\/\\d+\\//.test(x.h))"""
+            )
+        except Exception:
+            return None
+        seen, hrefs = [], set()
+        for row in rows or []:
+            if row["h"] in hrefs:
+                continue
+            hrefs.add(row["h"])
+            low = row["t"].lower()
+            if "locked" in low or "under maintenance" in low:
+                continue
+            seen.append(row)
+        return seen or None
+
+    courses = poll(listed, 25, interval=0.5, label="your enrollments") or []
+    found = []
+    for course in courses[:20]:
+        match = re.search(r"/learn/course/(\d+)/([^/?#]+)", course["h"])
+        if not match:
+            continue
+        title = course["t"] or match.group(2)
+        lessons_url = f"{ACADEMY_ORIGIN}/learn/courses/{match.group(1)}/{match.group(2)}/lessons"
+        try:
+            page.goto(lessons_url, wait_until="domcontentloaded")
+        except Exception:
+            log(f"  skip {title[:60]} (page did not load)")
+            continue
+        url = _open_lab_lesson(page)
+        if not url:
+            log(f"  skip {title[:60]}")
+            continue
+        lesson = "Lab Environment"
+        found.append((_course_score(title, lesson), title, lesson, url))
+        log(f"  enrolled lab: {title[:70]}")
+    return found
+
+
+def _catalog_candidates(page):
+    page.goto(CATALOG_ETL_URL, wait_until="domcontentloaded")
+
+    def cards():
+        try:
+            rows = page.evaluate(
+                """() => [...document.querySelectorAll("[id$='-card-title']")].map(a => {
+                    const root = a.closest('ui-card') || a.parentElement;
+                    return {
+                        id: a.id,
+                        title: (a.innerText || '').trim(),
+                        card: ((root && root.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 280)
+                    };
+                }).filter(x => x.id && x.title)"""
+            )
+        except Exception:
+            return None
+        return rows or None
+
+    rows = poll(cards, 25, interval=0.5, label="the course catalog") or []
+    picked = []
+    for row in rows:
+        title = row["title"].strip()
+        blob = row["card"]
+        low = blob.lower()
+        if "free" not in low or "e-learning" not in low or "ilt" in low:
+            continue
+        if not re.search(r"\bEN\b", blob):
+            continue
+        if re.search(r" - (french|japanese|korean|spanish|portuguese|mandarin|chinese)\b", title, re.I):
+            continue
+        picked.append(row)
+    picked.sort(key=lambda row: _course_score(row["title"], row["card"]), reverse=True)
+    return picked
+
+
+def _enroll_free_course(page):
+    """Enroll when the course is free and its syllabus has a lab. Returns the lesson URL."""
+    if "/learn/courses/" not in (page.url or ""):
+        return None
+    state = poll(lambda: _course_state(page), 18, interval=0.4)
+    if state != "lab":
+        return None
+    text = all_text(page).lower()
+    if "free" not in text:
+        log("  skip (not a free course)")
+        return None
+    button = page.get_by_role("button", name=re.compile(r"^enroll$", re.I))
+    if button.count():
+        log("  enrolling")
+        button.first.click(timeout=5000)
+        click_any(page, [r"^enroll$", r"^confirm$", r"^yes$", r"^ok$"], timeout=4000)
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            if page.get_by_role("button", name=re.compile(r"^enroll$", re.I)).count() == 0:
+                break
+            time.sleep(0.4)
+    return _open_lab_lesson(page)
+
+
+def choose_eligible_course(context, cfg):
+    """Pick a course this account can open that has a lab, enrolling in one if needed.
+
+    An enrolled ETL lab wins. Otherwise a free ETL course from the catalog is
+    enrolled. Any other enrolled lab is the fallback. Paid courses are not enrolled.
+    """
+    page = context.pages[0] if context.pages else context.new_page()
+    log("looking for a course with a lab")
+    found = _enrolled_labs(page)
+    best = max((item[0] for item in found), default=-1)
+    if best < 25:
+        log("looking for a free ETL course to enroll in")
+        for row in _catalog_candidates(page)[:6]:
+            log(f"  catalog: {row['title'][:70]}")
+            page.goto(CATALOG_ETL_URL, wait_until="domcontentloaded")
+            if not poll(lambda: page.locator(f"#{row['id']}").count() > 0, 12):
+                log("  could not open that course")
+                continue
+            opened = False
+            try:
+                page.locator(f"#{row['id']}").click(timeout=5000)
+                opened = bool(poll(lambda: "/learn/courses/" in (page.url or ""), 6))
+                if not opened:
+                    page.evaluate(
+                        """(id) => {
+                            const el = document.getElementById(id);
+                            const card = el && (el.closest('ui-card') || el);
+                            if (card) card.click();
+                        }""",
+                        row["id"],
+                    )
+                    opened = bool(poll(lambda: "/learn/courses/" in (page.url or ""), 6))
+            except Exception:
+                opened = False
+            if not opened:
+                log("  could not open that course")
+                continue
+            url = _enroll_free_course(page)
+            if not url:
+                log("  no lab lesson there")
+                continue
+            found.append((_course_score(row["title"], "Lab Environment") + 5, row["title"], "Lab Environment", url))
+            break
+
+    if not found:
+        if cfg.get("lesson_url"):
+            log("  no eligible lab found; keeping the lesson already in config.json")
+            return
+        raise Failure(
+            "No free course with a lab was available to enroll in, and none of your "
+            "enrollments has one. Set lesson_url and auto_course false to pin a lesson."
+        )
+
+    found.sort(key=lambda item: item[0], reverse=True)
+    _score, title, lesson, url = found[0]
+    cfg["lesson_url"] = url
+    cfg["lesson_match"] = cfg.get("lesson_match") or "Lab Environment"
+    _remember_lesson(cfg)
+    log(f"chose {title[:70]}")
+    log(f"  {url}")
+
+
 def open_lesson(context, cfg):
     page = context.pages[0] if context.pages else context.new_page()
     log("opening the lesson page")
@@ -355,6 +634,8 @@ def find_workspace(context):
 
 
 def get_workspace(context, cfg):
+    if cfg.get("auto_course", True):
+        choose_eligible_course(context, cfg)
     page = open_lesson(context, cfg)
 
     labels = [cfg["cookie_choice"], "Reject All", "Accept All"]
@@ -727,7 +1008,7 @@ def cmd_login(cfg):
         context = launch(playwright, cfg, headless=False)
         page = context.pages[0] if context.pages else context.new_page()
         try:
-            page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
+            page.goto(cfg["lesson_url"] or ENROLLMENTS_URL, wait_until="domcontentloaded")
         except Exception:
             pass
         print(
@@ -809,7 +1090,7 @@ def cmd_check(cfg):
         context = launch(playwright, cfg, headless=True)
         try:
             page = context.pages[0] if context.pages else context.new_page()
-            page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
+            page.goto(cfg["lesson_url"] or ENROLLMENTS_URL, wait_until="domcontentloaded")
             ok = wait_lms_state(page, timeout=30) == "in"
             log("session is valid" if ok else "session is EXPIRED - run --login")
             return 0 if ok else 1

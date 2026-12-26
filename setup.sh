@@ -34,8 +34,8 @@ if [[ ! -f config.json ]]; then
   cat <<EOF
 
 Created config.json.
-1. Set lesson_url to your own lab lesson.
-2. Sign in once: ./labrefresh --login
+Sign in once: ./labrefresh --login
+An enrolled course with a lab is chosen automatically.
 
 EOF
 fi

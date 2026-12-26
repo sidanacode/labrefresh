@@ -34,8 +34,8 @@ if (-not (Test-Path config.json)) {
     Copy-Item config.example.json config.json
     Write-Host ""
     Write-Host "Created config.json."
-    Write-Host "1. Set lesson_url to your own lab lesson."
-    Write-Host "2. Sign in once: .\labrefresh.cmd --login"
+    Write-Host "Sign in once: .\labrefresh.cmd --login"
+    Write-Host "An enrolled course with a lab is chosen automatically."
     Write-Host ""
 }
 
