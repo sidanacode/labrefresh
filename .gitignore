@@ -14,3 +14,9 @@ __pycache__/
 
 # Local snapshots of this folder can include config.json
 *.zip
+
+# Written after a successful refresh; the scheduler uses it
+.last-refresh
+
+.venv/
+.DS_Store

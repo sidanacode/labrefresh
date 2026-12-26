@@ -1,0 +1,13 @@
+#!/bin/bash
+# Opens Terminal and runs the refresh. The app stays inside the labrefresh folder;
+# a Desktop shortcut can point at it.
+ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+osascript - "$ROOT" <<'EOF'
+on run argv
+  set root to item 1 of argv
+  tell application "Terminal"
+    activate
+    do script "cd " & quoted form of root & " && ./click-refresh.sh"
+  end tell
+end run
+EOF

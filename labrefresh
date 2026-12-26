@@ -1,0 +1,9 @@
+#!/bin/bash
+# labrefresh — run the lab refresh with this folder's virtualenv.
+set -euo pipefail
+cd "$(dirname "$0")"
+if [[ ! -x .venv/bin/python ]]; then
+  echo "labrefresh is not set up yet. From this folder, run: ./setup.sh" >&2
+  exit 1
+fi
+exec .venv/bin/python refresh_lab.py "$@"

@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Re-provision a Databricks training lab and repoint Claude Code at the new workspace.
+"""labrefresh — relaunch a Databricks training lab and repoint Claude Code at it.
 
-  python refresh_lab.py --login    interactive sign-in (visible browser), then a full refresh
-  python refresh_lab.py --login-only   sign in only
-  python refresh_lab.py            full refresh, then patch the Claude Code settings file
-  python refresh_lab.py --check    report whether the saved session is still valid
+  ./labrefresh --login       sign in once, then refresh
+  ./labrefresh --login-only  sign in only
+  ./labrefresh               refresh, then update ~/.claude/settings.json
+  ./labrefresh --check       report whether the saved sign-in is still valid
 
-Settings come from config.json; see config.example.json and README.md.
+Settings come from config.json. See config.example.json and README.md.
 """
 
 import argparse
@@ -14,16 +14,18 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
+STAMP_PATH = HERE / ".last-refresh"
 
 DEFAULTS = {
     "lesson_url": "",
@@ -70,6 +72,54 @@ def log(msg):
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
+def notify(message):
+    """Surface a scheduled run. Interactive terminals already show the log."""
+    if sys.stdout.isatty():
+        return
+    safe = message.replace("\\", " ").replace('"', "'")[:180]
+    if sys.platform == "darwin":
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{safe}" with title "labrefresh"'],
+            check=False,
+        )
+        return
+    if sys.platform != "win32":
+        return
+    text = safe.replace("'", "''")
+    script = (
+        f"$m = '{text}'; "
+        "try { "
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; "
+        "$t = [Windows.UI.Notifications.ToastTemplateType]::ToastText02; "
+        "$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent($t); "
+        "$n = $x.GetElementsByTagName('text'); "
+        "$n.Item(0).AppendChild($x.CreateTextNode('labrefresh')) | Out-Null; "
+        "$n.Item(1).AppendChild($x.CreateTextNode($m)) | Out-Null; "
+        "$toast = [Windows.UI.Notifications.ToastNotification]::new($x); "
+        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('labrefresh').Show($toast) "
+        "} catch {}"
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        check=False,
+    )
+
+
+def stamp_age_hours():
+    try:
+        raw = STAMP_PATH.read_text(encoding="utf-8").strip()
+        done = datetime.fromisoformat(raw)
+    except (OSError, ValueError):
+        return None
+    if done.tzinfo is None:
+        done = done.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - done).total_seconds() / 3600
+
+
+def write_stamp():
+    STAMP_PATH.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+
+
 def mask(token):
     return f"{token[:8]}...{token[-4:]}" if len(token) > 14 else "***"
 
@@ -98,7 +148,7 @@ def require_session(cfg):
     if not cookies.exists():
         raise Failure(
             f"No saved sign-in found in {cfg['profile_path']}.\n"
-            "Run this first:  python refresh_lab.py --login\n"
+            "Run this first:  ./labrefresh --login\n"
             "(If you moved or copied this folder, the browser-profile/ directory holds the session.)"
         )
 
@@ -265,7 +315,7 @@ def open_lesson(context, cfg):
     page.goto(cfg["lesson_url"], wait_until="domcontentloaded")
     state = wait_lms_state(page)
     if state == "out":
-        raise Failure("Session expired. Run:  python refresh_lab.py --login")
+        raise Failure("Session expired. Run:  ./labrefresh --login")
     if state == "unknown":
         raise Failure(
             "The lesson page never finished loading. Check your network, or run "
@@ -318,7 +368,7 @@ def get_workspace(context, cfg):
         if not poll(lambda: select_lab_lesson(page, cfg["lesson_match"]), 30, interval=0.3):
             # A late redirect to the sign-in page looks identical to a missing entry.
             if lms_state(page) == "out":
-                raise Failure("Session expired. Run:  python refresh_lab.py --login")
+                raise Failure("Session expired. Run:  ./labrefresh --login")
             dump(context, "no-lesson")
             raise Failure(
                 f"Could not find a syllabus entry matching {cfg['lesson_match']!r}. "
@@ -801,9 +851,20 @@ def main():
     parser.add_argument("--headed", action="store_true", help="show the browser window")
     parser.add_argument("--retries", type=int, default=2, help="retry a failed run this many times")
     parser.add_argument("--no-verify", action="store_true", help="skip the live key test")
+    parser.add_argument(
+        "--if-older-than",
+        type=float,
+        metavar="HOURS",
+        help="do nothing when the last successful refresh is newer than this",
+    )
     args = parser.parse_args()
 
     try:
+        if args.if_older_than is not None:
+            age = stamp_age_hours()
+            if age is not None and age < args.if_older_than:
+                log(f"last refresh was {age:.1f}h ago; nothing to do")
+                return 0
         require_playwright()
         cfg = load_config()
 
@@ -839,11 +900,15 @@ def main():
                 raise Failure("The new key was rejected by the gateway; settings left unchanged.")
 
         patch_settings(cfg, workspace, token, args.dry_run)
+        if not args.dry_run:
+            write_stamp()
         log("done - restart Claude Code so it picks up the new key")
+        notify("Lab key refreshed. Restart Claude Code to use it.")
         return 0
 
     except Failure as exc:
         print(f"\nERROR: {exc}\n", file=sys.stderr)
+        notify(str(exc)[:180])
         return 1
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)

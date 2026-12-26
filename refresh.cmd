@@ -1,7 +1,5 @@
 @echo off
-rem Double-click to refresh the lab key: signs in if needed (a browser window opens;
-rem if you are still signed in it closes by itself), refreshes, then opens a fresh
-rem PowerShell window and closes this one.
+rem Double-click to sign in if needed, refresh, then open a PowerShell window.
 setlocal
 cd /d "%~dp0"
 
@@ -12,8 +10,14 @@ rem Folder the new PowerShell window opens in.
 set "WORK_DIR=%USERPROFILE%"
 rem ---------------------------------------------------------------------------
 
-where python >nul 2>nul && (set "PY=python") || (set "PY=py")
-%PY% refresh_lab.py --login %*
+if not exist ".venv\Scripts\python.exe" (
+    echo labrefresh is not set up yet. From this folder, run:
+    echo   powershell -ExecutionPolicy Bypass -File .\setup.ps1
+    pause
+    exit /b 1
+)
+
+".venv\Scripts\python.exe" refresh_lab.py --login %*
 if errorlevel 1 (
     echo.
     echo Refresh FAILED - read the message above.
@@ -21,8 +25,6 @@ if errorlevel 1 (
     exit /b 1
 )
 
-rem WORK_DIR reaches the new window as an environment variable, so paths with
-rem spaces or "&" need no extra quoting.
 if "%START_CLAUDE%"=="1" (
     start "Claude Code" powershell -NoExit -Command "Set-Location -LiteralPath $env:WORK_DIR; claude"
 ) else (

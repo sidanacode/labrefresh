@@ -1,4 +1,4 @@
-# Databricks lab refresh
+# labrefresh
 
 Training labs (Databricks Academy / Partner Academy labs hosted on Vocareum) expire after a
 few hours. If you use the lab's **AI Gateway** as the backend for Claude Code, every expiry
@@ -20,29 +20,37 @@ This script does all of that in about a minute and a half, without a browser win
 
 ## Setup (once)
 
-```bash
-pip install -r requirements.txt
-python -m playwright install chromium
-```
+From this folder. This creates `.venv`, installs Chromium, copies `config.example.json`
+to `config.json` when you don't already have one, and schedules a refresh every 3 hours.
 
-Copy the example config and edit it:
+Mac:
 
 ```bash
-cp config.example.json config.json
+./setup.sh
 ```
 
-Set **`lesson_url`** to the lesson that launches your lab. Open that lesson in your normal
-browser and copy the address bar; it looks like:
+`REFRESH_HOURS=2 ./setup.sh` changes the gap. `./setup.sh --uninstall` removes only the schedule.
+
+Windows, in PowerShell:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+`$env:REFRESH_HOURS=2; .\setup.ps1` changes the gap. `.\setup.ps1 -Uninstall` removes only the schedule. Python has to be on PATH (`py` or `python`).
+
+Set **`lesson_url`** in `config.json` to the lesson that launches your lab. Open that
+lesson in your normal browser and copy the address bar; it looks like:
 
 ```
 https://partner-academy.databricks.com/learn/courses/3851/some-course/lessons/56277/some-lab-lesson
 ```
 
-Then sign in once:
+Then sign in once.
 
-```bash
-python refresh_lab.py --login
-```
+Mac: `./labrefresh --login`
+
+Windows: `.\labrefresh.cmd --login`
 
 A browser window opens. Sign in normally — **including any SSO redirect or emailed one-time
 code**. A few seconds after you are signed in, the script closes the window, saves the
@@ -54,27 +62,55 @@ any page and none of them reliably say "signed in". Your session is saved in
 
 > **Closing the browser window once you have signed in is fine** — the cookie has already been
 > written, so the script carries on with the refresh. Ctrl+C at the sign-in step works the
-same way.
+> same way.
 
 ## Everyday use
 
-```bash
-python refresh_lab.py
-```
+Double-click instead of typing a command. The first click sets up if needed, then signs in and refreshes. Later clicks sign in only when the saved session has expired.
+
+- Mac: `Labrefresh.app` in this folder. A shortcut is also on your Desktop. Drag the app to the Dock if you want it there.
+- Windows: `Labrefresh.bat`
+
+Mac from a terminal: `./labrefresh`
+
+Windows from a terminal: `.\labrefresh.cmd`
 
 Then **restart Claude Code** — it reads `settings.json` at startup and will not pick up a new
 key mid-session.
 
+## Refresh before the lab expires
+
+The schedule runs every 3 hours and skips the run when the last success is newer than that.
+Output goes to `debug/refresh.log`. A failed run raises a notification — usually because the
+Partner Academy sign-in expired, which still needs a `--login` run. On Windows the task is
+named `labrefresh` and runs when you are logged in, including after the machine wakes.
+
+A Claude Code hook is the wrong trigger: it only runs when Claude starts, so a lab can die
+during a long session.
+
+## Sharing
+
+Share the git checkout, not a zip of this folder. Each person runs `./setup.sh` or
+`.\setup.ps1` and signs in with their own account. These stay on the machine that created
+them and are gitignored:
+
+- `config.json` — their lesson URL
+- `browser-profile/` — their signed-in session
+- `.last-refresh`, `.venv/`, `debug/`
+
 ### Other commands
+
+On Windows, use `.\labrefresh.cmd` with the same flags.
 
 | Command | What it does |
 | --- | --- |
-| `python refresh_lab.py --check` | Says whether your saved sign-in is still valid |
-| `python refresh_lab.py --login` | Sign in again after the session expires (observed: within a day), then refresh |
-| `python refresh_lab.py --login-only` | Sign in again without refreshing |
-| `python refresh_lab.py --dry-run` | Runs everything, prints the config, writes nothing |
-| `python refresh_lab.py --headed` | Shows the browser so you can watch it work |
-| `python refresh_lab.py --gateway-only https://dbc-xxxx.cloud.databricks.com` | Skips the course; just mints a key for a workspace you already have |
+| `./labrefresh --check` | Says whether your saved sign-in is still valid |
+| `./labrefresh --login` | Sign in again after the session expires (observed: within a day), then refresh |
+| `./labrefresh --login-only` | Sign in again without refreshing |
+| `./labrefresh --dry-run` | Runs everything, prints the config, writes nothing |
+| `./labrefresh --headed` | Shows the browser so you can watch it work |
+| `./labrefresh --gateway-only https://dbc-xxxx.cloud.databricks.com` | Skips the course; just mints a key for a workspace you already have |
+| `./labrefresh --if-older-than 3` | Refreshes only when the last success is older than 3 hours |
 
 ## Configuration
 
@@ -141,7 +177,7 @@ Both folders are already in `.gitignore`.
 
 ## Troubleshooting
 
-**`ERROR: Session expired. Run: python refresh_lab.py --login`**
+**`ERROR: Session expired. Run: ./labrefresh --login`**
 Expected. The LMS session has been seen to expire overnight, so treat `--login` as a routine
 step rather than a rare one. `--check` tells you in ~15s whether you need it.
 
