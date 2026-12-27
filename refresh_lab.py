@@ -13,6 +13,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,7 @@ from urllib.parse import quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 STAMP_PATH = HERE / ".last-refresh"
+ATTEMPT_PATH = HERE / ".last-attempt"
 
 DEFAULTS = {
     "lesson_url": "",
@@ -87,6 +89,47 @@ def log(msg):
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
 
+def apple_id():
+    """The iCloud account on this Mac. An iMessage to it shows on the iPhone."""
+    try:
+        out = subprocess.check_output(
+            ["defaults", "read", "MobileMeAccounts"], text=True, timeout=5
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    match = re.search(r'AccountID = "([^"]+)"', out)
+    return match.group(1) if match else ""
+
+
+def ping_iphone(message):
+    """Text this Mac's Apple ID. Messages delivers it to the signed-in iPhone."""
+    if sys.platform != "darwin":
+        return False
+    target = apple_id()
+    if not target:
+        return False
+    safe = message.replace("\\", " ").replace('"', "'")[:180]
+    script = (
+        'tell application "Messages"\n'
+        "activate\n"
+        "set targetService to first service whose service type = iMessage\n"
+        f'set targetBuddy to participant "{target}" of targetService\n'
+        f'send "labrefresh: {safe}" to targetBuddy\n'
+        "end tell"
+    )
+    try:
+        result = subprocess.run(
+            ["osascript", "-e", script], capture_output=True, text=True, timeout=20
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        log("  could not text the iPhone. Open Messages and sign in with this Mac's Apple ID.")
+        return False
+    log(f"  texted {target}")
+    return True
+
+
 def notify(message):
     """Surface a scheduled run. Interactive terminals already show the log."""
     if sys.stdout.isatty():
@@ -120,19 +163,38 @@ def notify(message):
     )
 
 
-def stamp_age_hours():
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def stamp_age_hours(path):
     try:
-        raw = STAMP_PATH.read_text(encoding="utf-8").strip()
+        raw = path.read_text(encoding="utf-8").strip()
         done = datetime.fromisoformat(raw)
     except (OSError, ValueError):
         return None
     if done.tzinfo is None:
         done = done.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - done).total_seconds() / 3600
+    return (utcnow() - done).total_seconds() / 3600
 
 
-def write_stamp():
-    STAMP_PATH.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+def write_stamp(path):
+    write_atomic(path, utcnow().isoformat(), 0o644)
+
+
+def not_due(hours):
+    """Why a scheduled run should do nothing yet, or None.
+
+    A success waits the full interval. A failed attempt only waits 20 minutes,
+    so the next check can try again inside the same lab window.
+    """
+    success = stamp_age_hours(STAMP_PATH)
+    if success is not None and abs(success) < hours:
+        return f"last refresh was {success:.1f}h ago; nothing to do"
+    attempt = stamp_age_hours(ATTEMPT_PATH)
+    if attempt is not None and abs(attempt) < 0.33:
+        return f"last attempt was {attempt:.1f}h ago; nothing to do"
+    return None
 
 
 def mask(token):
@@ -526,6 +588,43 @@ def _enroll_free_course(page):
     return _open_lab_lesson(page)
 
 
+def _enroll_from_catalog(page):
+    """Enroll in the best free ETL course that has a lab. Empty if none does."""
+    found = []
+    for row in _catalog_candidates(page)[:6]:
+        log(f"  catalog: {row['title'][:70]}")
+        page.goto(CATALOG_ETL_URL, wait_until="domcontentloaded")
+        if not poll(lambda: page.locator(f"#{row['id']}").count() > 0, 12):
+            log("  could not open that course")
+            continue
+        opened = False
+        try:
+            page.locator(f"#{row['id']}").click(timeout=5000)
+            opened = bool(poll(lambda: "/learn/courses/" in (page.url or ""), 6))
+            if not opened:
+                page.evaluate(
+                    """(id) => {
+                        const el = document.getElementById(id);
+                        const card = el && (el.closest('ui-card') || el);
+                        if (card) card.click();
+                    }""",
+                    row["id"],
+                )
+                opened = bool(poll(lambda: "/learn/courses/" in (page.url or ""), 6))
+        except Exception:
+            opened = False
+        if not opened:
+            log("  could not open that course")
+            continue
+        url = _enroll_free_course(page)
+        if not url:
+            log("  no lab lesson there")
+            continue
+        found.append((_course_score(row["title"], "Lab Environment") + 5, row["title"], "Lab Environment", url))
+        break
+    return found
+
+
 def choose_eligible_course(context, cfg):
     """Pick a course this account can open that has a lab, enrolling in one if needed.
 
@@ -538,37 +637,17 @@ def choose_eligible_course(context, cfg):
     best = max((item[0] for item in found), default=-1)
     if best < 25:
         log("looking for a free ETL course to enroll in")
-        for row in _catalog_candidates(page)[:6]:
-            log(f"  catalog: {row['title'][:70]}")
-            page.goto(CATALOG_ETL_URL, wait_until="domcontentloaded")
-            if not poll(lambda: page.locator(f"#{row['id']}").count() > 0, 12):
-                log("  could not open that course")
-                continue
-            opened = False
-            try:
-                page.locator(f"#{row['id']}").click(timeout=5000)
-                opened = bool(poll(lambda: "/learn/courses/" in (page.url or ""), 6))
-                if not opened:
-                    page.evaluate(
-                        """(id) => {
-                            const el = document.getElementById(id);
-                            const card = el && (el.closest('ui-card') || el);
-                            if (card) card.click();
-                        }""",
-                        row["id"],
-                    )
-                    opened = bool(poll(lambda: "/learn/courses/" in (page.url or ""), 6))
-            except Exception:
-                opened = False
-            if not opened:
-                log("  could not open that course")
-                continue
-            url = _enroll_free_course(page)
-            if not url:
-                log("  no lab lesson there")
-                continue
-            found.append((_course_score(row["title"], "Lab Environment") + 5, row["title"], "Lab Environment", url))
-            break
+        try:
+            found.extend(_enroll_from_catalog(page))
+        except Exception as exc:
+            if type(exc).__name__ == "TargetClosedError":
+                if not found:
+                    raise Failure("The browser closed before a course could be chosen.")
+                log("  catalog search stopped because the browser closed; using an enrolled lab")
+            elif found:
+                log(f"  catalog search stopped ({type(exc).__name__}); using an enrolled lab")
+            else:
+                raise
 
     if not found:
         if cfg.get("lesson_url"):
@@ -603,16 +682,93 @@ def open_lesson(context, cfg):
     return page
 
 
-def select_lab_lesson(page, match):
-    for selector in ("dcb-sh-content-title", "[class*=list-item-title]", "li"):
+def dismiss_menu(page):
+    """The left nav stays open and swallows clicks meant for the lesson."""
+    try:
+        page.evaluate(
+            """() => {
+                const menu = document.querySelector('app-layout-menu');
+                if (menu) menu.style.pointerEvents = 'none';
+            }"""
+        )
+    except Exception:
+        pass
+
+
+# Controls that start a new lab. "Resume training" is not one of them: on a
+# completed lesson it only reveals the completion step, where Retake appears.
+LAB_LAUNCH = [r"retake the lesson", r"^retake$", r"start the lesson", r"^launch$"]
+
+
+def click_button(page, pattern, timeout=6):
+    """Click a visible button whose name matches. Do not wait for a navigation."""
+    rx = re.compile(pattern, re.I)
+    loc = page.get_by_role("button", name=rx)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        dismiss_menu(page)
         try:
-            item = page.locator(selector, has_text=match).first
-            item.wait_for(state="visible", timeout=600)
-            item.click(timeout=2000)
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=2500, force=True, no_wait_after=True)
+                return True
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
+
+def launch_lab(page):
+    """Start a new lab.
+
+    A finished lesson only shows Resume training. That click reveals
+    Retake the lesson, and Retake is what opens Vocareum. Start the lesson
+    and Launch are the same step on a lesson that has not been taken yet.
+    """
+    dismiss_menu(page)
+    for pattern in LAB_LAUNCH:
+        if click_button(page, pattern, timeout=3):
+            log(f"  clicked '{pattern}'")
             return True
+    if click_button(page, r"resume training", timeout=4):
+        log("  clicked 'resume training'")
+        for pattern in LAB_LAUNCH:
+            if click_button(page, pattern, timeout=8):
+                log(f"  clicked '{pattern}'")
+                return True
+    return False
+
+
+def select_lab_lesson(page, match):
+    """Click the syllabus title itself, not a parent row that also lists other lessons.
+
+    The title lives in a shadow tree, so this uses Playwright's text search, which
+    sees that tree, and picks the shortest visible match.
+    """
+    loc = page.get_by_text(re.compile(re.escape(match), re.I))
+    try:
+        count = min(loc.count(), 12)
+    except Exception:
+        return False
+    best = None
+    best_len = 10**9
+    for i in range(count):
+        item = loc.nth(i)
+        try:
+            if not item.is_visible():
+                continue
+            text = " ".join(item.inner_text(timeout=400).split())
         except Exception:
             continue
-    return False
+        if match.lower() in text.lower() and len(text) < best_len and len(text) < 180:
+            best, best_len = item, len(text)
+    if best is None:
+        return False
+    dismiss_menu(page)
+    try:
+        best.click(timeout=2000, force=True)
+        return True
+    except Exception:
+        return False
 
 
 def find_workspace(context):
@@ -634,7 +790,10 @@ def find_workspace(context):
 
 
 def get_workspace(context, cfg):
-    if cfg.get("auto_course", True):
+    # A saved lab lesson is relaunched directly. Searching the catalog on every
+    # run is what made scheduled refreshes stall and fail.
+    saved = cfg.get("lesson_url") or ""
+    if cfg.get("auto_course", True) and "lab-environment" not in saved:
         choose_eligible_course(context, cfg)
     page = open_lesson(context, cfg)
 
@@ -644,8 +803,9 @@ def get_workspace(context, cfg):
     # The retake control only renders once the lab lesson is selected in the
     # syllabus. Never click "Retake the course" - that resets course progress.
     log(f"selecting the lab lesson (matching {cfg['lesson_match']!r})")
-    retake = [r"retake the lesson", r"^retake$", r"start the lesson", r"launch"]
     for _ in range(2):
+        if launch_lab(page):
+            break
         if not poll(lambda: select_lab_lesson(page, cfg["lesson_match"]), 30, interval=0.3):
             # A late redirect to the sign-in page looks identical to a missing entry.
             if lms_state(page) == "out":
@@ -657,7 +817,7 @@ def get_workspace(context, cfg):
             )
         # The button shows within ~2s of a click that registered; a click that
         # landed before the page was interactive is cheaper to redo than to wait out.
-        if click_any(page, retake, timeout=10000):
+        if launch_lab(page):
             break
         log("  no 'Retake the lesson' button yet; selecting the lesson again")
     else:
@@ -933,6 +1093,13 @@ def get_token(context, cfg, page, workspace):
     return token
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would resend the key headers to wherever a redirect points."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def verify(workspace, token, model):
     """Prove the key works before we rely on it."""
     url = f"{workspace}/ai-gateway/anthropic/v1/messages"
@@ -944,20 +1111,22 @@ def verify(workspace, token, model):
         data=body,
         headers={
             "Authorization": f"Bearer {token}",
+            # Claude Code sends an apiKeyHelper's output in both headers.
+            "x-api-key": token,
             "content-type": "application/json",
             "anthropic-version": "2023-06-01",
             "x-databricks-use-coding-agent-mode": "true",
         },
     )
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.build_opener(_NoRedirect).open(request, timeout=60) as response:
             log(f"verified: gateway answered HTTP {response.status}")
             return True
     except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
+        if exc.code in (400, 401, 403) or 300 <= exc.code < 400:
             log(f"verify FAILED: gateway rejected the key (HTTP {exc.code})")
             return False
-        # Any other status still proves the key authenticated.
+        # Any other status (429, 5xx) still proves the key authenticated.
         log(f"verified: key accepted (gateway returned HTTP {exc.code})")
         return True
     except Exception as exc:
@@ -965,7 +1134,58 @@ def verify(workspace, token, model):
         return True
 
 
+def helper_paths(cfg):
+    """(helper script, key store), both next to the settings file."""
+    folder = cfg["settings_file"].parent
+    return folder / "labrefresh-helper.py", folder / "labrefresh-key"
+
+
+def helper_command(cfg):
+    """The apiKeyHelper line. Claude Code runs it with /bin/sh, or cmd on Windows."""
+    script, _ = helper_paths(cfg)
+    if sys.platform == "win32":
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        return f'"{python}" -I -S "{script}" "{cfg["settings_file"]}"'
+    # The system Python outlives venv rebuilds and Homebrew upgrades.
+    python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+    return shlex.join([python, "-I", "-S", str(script), str(cfg["settings_file"])])
+
+
+def write_atomic(path, text, mode=0o600):
+    """Replace path in one step, so a failed write leaves the old file intact."""
+    temp = path.with_name(path.name + ".tmp")
+    temp.unlink(missing_ok=True)
+    try:
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode), "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def key_store_text(path, url, token):
+    """The new pair first, plus the previous one for sessions that have not reloaded.
+
+    Each key stays bound to its own URL, so the file is safe to read at any point
+    between this write and the settings write.
+    """
+    try:
+        old = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, ValueError):
+        old = []
+    previous = [line for line in old if len(line.split()) == 2 and line.split()[0] != url]
+    return "".join(f"{line}\n" for line in [f"{url} {token}", *previous[:1]])
+
+
 def patch_settings(cfg, workspace, token, dry_run):
+    """Point Claude Code at the new lab so that running sessions follow along.
+
+    The key goes through apiKeyHelper, which Claude Code re-runs after a 401 or
+    403. A key in env.ANTHROPIC_AUTH_TOKEN is not re-read that way, and
+    CLAUDE_CODE_USE_GATEWAY pins the URL and key a session started with.
+    """
     target = cfg["settings_file"]
     settings = {}
     if target.exists():
@@ -974,17 +1194,24 @@ def patch_settings(cfg, workspace, token, dry_run):
         except json.JSONDecodeError as exc:
             raise Failure(f"{target} is not valid JSON ({exc}); fix or move it first.")
 
+    script, store = helper_paths(cfg)
+    existing = settings.get("apiKeyHelper")
+    if existing and existing != helper_command(cfg) and str(script) not in existing:
+        raise Failure(f"{target} already has a different apiKeyHelper; remove it to use labrefresh.")
+    settings["apiKeyHelper"] = helper_command(cfg)
+
+    url = f"{workspace}/ai-gateway/anthropic"
     env = settings.setdefault("env", {})
-    env.update(
-        {
-            "ANTHROPIC_MODEL": cfg["model"],
-            "ANTHROPIC_BASE_URL": f"{workspace}/ai-gateway/anthropic",
-            "ANTHROPIC_AUTH_TOKEN": token,
-            "ANTHROPIC_CUSTOM_HEADERS": "x-databricks-use-coding-agent-mode: true",
-            "CLAUDE_CODE_USE_GATEWAY": "1",
-        }
-    )
+    # Gateway mode sent Anthropic no telemetry; keep it that way unless you chose otherwise.
+    env.setdefault("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+    env["ANTHROPIC_MODEL"] = cfg["model"]
+    env["ANTHROPIC_CUSTOM_HEADERS"] = "x-databricks-use-coding-agent-mode: true"
     env.update(cfg.get("extra_env") or {})
+    # Set after extra_env: the key is only ever bound to the lab's own gateway.
+    env["ANTHROPIC_BASE_URL"] = url
+    # Blank, not removed: a token exported in a shell would otherwise outrank the helper.
+    env["ANTHROPIC_AUTH_TOKEN"] = ""
+    env.pop("CLAUDE_CODE_USE_GATEWAY", None)
     body = json.dumps(settings, indent=4) + "\n"
 
     if dry_run:
@@ -993,11 +1220,16 @@ def patch_settings(cfg, workspace, token, dry_run):
         return
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(script, (HERE / "key_helper.py").read_text(encoding="utf-8"))
+    # Key before settings: a session that sees the new URL must already find its key.
+    write_atomic(store, key_store_text(store, url, token))
+    mode = 0o644
     if target.exists():
-        shutil.copy2(target, target.with_suffix(".json.bak"))
-    temp = target.with_suffix(".json.tmp")
-    temp.write_text(body, encoding="utf-8")
-    os.replace(temp, target)
+        mode = target.stat().st_mode & 0o777
+        backup = target.with_suffix(".json.bak")
+        shutil.copy2(target, backup)
+        backup.chmod(0o600)  # older settings files held the key itself
+    write_atomic(target, body, mode)
     log(f"updated {target}")
 
 
@@ -1136,16 +1368,24 @@ def main():
         "--if-older-than",
         type=float,
         metavar="HOURS",
-        help="do nothing when the last successful refresh is newer than this",
+        help="for the scheduler: do nothing when the last success or attempt is newer than this",
     )
     args = parser.parse_args()
 
     try:
         if args.if_older_than is not None:
-            age = stamp_age_hours()
-            if age is not None and age < args.if_older_than:
-                log(f"last refresh was {age:.1f}h ago; nothing to do")
+            reason = not_due(args.if_older_than)
+            if reason:
+                log(reason)
                 return 0
+        # Recorded before any browser or network work. If it cannot be written,
+        # stop here rather than let every scheduled check try again.
+        if not (args.check or args.dry_run or args.login_only):
+            try:
+                write_stamp(ATTEMPT_PATH)
+            except OSError as exc:
+                print(f"\nERROR: cannot write {ATTEMPT_PATH}: {exc}\n", file=sys.stderr)
+                return 1
         require_playwright()
         cfg = load_config()
 
@@ -1180,17 +1420,28 @@ def main():
             if not verify(workspace, token, cfg["model"]):
                 raise Failure("The new key was rejected by the gateway; settings left unchanged.")
 
-        patch_settings(cfg, workspace, token, args.dry_run)
-        if not args.dry_run:
-            write_stamp()
-        log("done - restart Claude Code so it picks up the new key")
-        notify("Lab key refreshed. Restart Claude Code to use it.")
+        try:
+            patch_settings(cfg, workspace, token, args.dry_run)
+            if not args.dry_run:
+                write_stamp(STAMP_PATH)
+        except OSError as exc:
+            raise Failure(f"Could not save the new key: {exc}")
+        log("done - running Claude Code sessions pick up the new key")
+        notify("Lab key refreshed.")
         return 0
 
     except Failure as exc:
         print(f"\nERROR: {exc}\n", file=sys.stderr)
-        notify(str(exc)[:180])
+        text = str(exc)
+        notify(text[:180])
+        if any(word in text.lower() for word in ("sign in", "sign-in", "session expired", "--login")):
+            ping_iphone("Sign in on your Mac. The lab session expired.")
         return 1
+    except Exception as exc:
+        if type(exc).__name__ == "TargetClosedError":
+            print("\nERROR: The browser closed before the lab was ready.\n", file=sys.stderr)
+            return 1
+        raise
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr)
         return 130

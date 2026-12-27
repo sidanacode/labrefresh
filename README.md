@@ -22,6 +22,7 @@ This script does all of that in about a minute and a half, without a browser win
 
 From this folder. This creates `.venv`, installs Chromium, copies `config.example.json`
 to `config.json` when you don't already have one, and schedules a refresh every 3 hours.
+On Mac the schedule checks every 15 minutes whether one is due.
 
 Mac:
 
@@ -73,12 +74,15 @@ Mac from a terminal: `./labrefresh`
 
 Windows from a terminal: `.\labrefresh.cmd`
 
-Then **restart Claude Code** — it reads `settings.json` at startup and will not pick up a new
-key mid-session.
+No restart is needed: running Claude Code sessions move to the new lab and keep their
+conversation. The one exception is a session started while `settings.json` still had
+`CLAUDE_CODE_USE_GATEWAY` (written by older versions of this script). Restart that once.
 
 ## Refresh before the lab expires
 
-The schedule runs every 3 hours and skips the run when the last success is newer than that.
+A success waits 3 hours. A failed attempt is tried again after 20 minutes, not at the
+next 15-minute check. An early check
+reads two local files and nothing else. Runs you start yourself ignore both times.
 Output goes to `debug/refresh.log`. A failed run raises a notification — usually because the
 Partner Academy sign-in expired, which still needs a `--login` run. On Windows the task is
 named `labrefresh` and runs when you are logged in, including after the machine wakes.
@@ -108,7 +112,7 @@ On Windows, use `.\labrefresh.cmd` with the same flags.
 | `./labrefresh --dry-run` | Runs everything, prints the config, writes nothing |
 | `./labrefresh --headed` | Shows the browser so you can watch it work |
 | `./labrefresh --gateway-only https://dbc-xxxx.cloud.databricks.com` | Skips the course; just mints a key for a workspace you already have |
-| `./labrefresh --if-older-than 3` | Refreshes only when the last success is older than 3 hours |
+| `./labrefresh --if-older-than 3` | Refreshes only when the last success is older than 3 hours. A failed attempt waits 20 minutes |
 
 ## Configuration
 
@@ -124,10 +128,21 @@ On Windows, use `.\labrefresh.cmd` with the same flags.
 | `cookie_choice` | Which cookie-banner button to click, `"Reject All"` or `"Accept All"`. |
 | `extra_env` | Extra environment keys merged into the settings file. |
 
-The script only replaces the keys it manages (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`,
-`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_CUSTOM_HEADERS`, `CLAUDE_CODE_USE_GATEWAY`) plus anything in
-`extra_env`. Your other settings are preserved, and the previous file is kept as
-`settings.json.bak`.
+The script only replaces the keys it manages (`apiKeyHelper`, and in `env`:
+`ANTHROPIC_MODEL`, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`, a blank
+`ANTHROPIC_AUTH_TOKEN`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` when you have not set
+it) plus anything in `extra_env`, and removes
+`CLAUDE_CODE_USE_GATEWAY`. It stops if you already have a different `apiKeyHelper`.
+Your other settings are preserved, and the previous file is kept as `settings.json.bak`.
+
+The key itself is stored with its gateway URL in `labrefresh-key` next to the settings
+file, readable only by you. Claude Code gets it through
+[`apiKeyHelper`](https://code.claude.com/docs/en/settings-reference#apikeyhelper), which
+it re-runs every five minutes and after a `401` or `403`. The helper is a copy of
+`key_helper.py` placed beside the key. It releases the key only when `ANTHROPIC_BASE_URL` is
+that gateway and no project settings file above the working folder points elsewhere. That
+guards against sending the key to the wrong host by accident. It cannot stop a project you
+trust, which can run commands as you.
 
 ## How it works
 
@@ -156,7 +171,8 @@ The script only replaces the keys it manages (`ANTHROPIC_MODEL`, `ANTHROPIC_BASE
    with the browser session and the page's CSRF header; as a last resort it uses the snippet's
    copy button and reads the clipboard (this overwrites your clipboard).
 8. Sends one tiny request to the gateway to prove the key works.
-9. Writes the settings file atomically, keeping a `.bak` of the old one.
+9. Writes the key file, then the settings file, both atomically, keeping a `.bak` of the
+   old settings.
 
 Sign-in is deliberately *not* automated: SSO plus an emailed one-time code cannot be scripted
 safely, and no password is ever stored. You sign in by hand, and the saved cookies cover every
@@ -170,6 +186,7 @@ run until the LMS expires them — in practice under a day, so expect to re-run 
   fails, and clears the previous run's screenshots when a new refresh starts. Delete them
   yourself once you have fixed the problem.
 - The API key is masked in all normal output, and in `--dry-run` output.
+- `labrefresh-key` (next to your settings file) holds the live API key and the previous one.
 - Everything stays on your machine; nothing is uploaded anywhere.
 
 Both folders are already in `.gitignore`.
@@ -218,8 +235,10 @@ Some LMS pages render nothing under Playwright's old headless shell. This script
 avoids that by running real Chromium in `--headless=new` mode — if you modify the launch
 options, keep that.
 
-**Claude Code still uses the old key**
-Restart it. Environment variables from `settings.json` are read once at startup.
+**Claude Code still uses the old key** (`403 API tokens are disabled for user`)
+If the session started while `settings.json` had `CLAUDE_CODE_USE_GATEWAY`, restart it once.
+Otherwise the lab has probably been relaunched or has expired before a new key was written:
+run a refresh, then send the message again.
 
 ## Notes and limits
 

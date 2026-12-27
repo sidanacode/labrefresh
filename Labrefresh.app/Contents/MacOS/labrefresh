@@ -1,6 +1,6 @@
 #!/bin/bash
-# Opens Terminal and runs the refresh. The app stays inside the labrefresh folder;
-# a Desktop shortcut can point at it.
+# Opens Terminal and runs the refresh. This copy lives inside the project.
+# setup.sh writes the Desktop and Applications copies with a fixed path.
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 osascript - "$ROOT" <<'EOF'
 on run argv

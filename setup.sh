@@ -6,7 +6,9 @@ cd "$(dirname "$0")"
 ROOT="$(pwd)"
 NAME="labrefresh"
 HOURS="${REFRESH_HOURS:-3}"
-INTERVAL="$((HOURS * 3600))"
+# How often to check, not how often to refresh: an early check only reads two
+# local files. Checking once per HOURS would skip every other turn.
+INTERVAL=900
 LABEL="com.labrefresh"
 OLD_LABEL="com.refresh-lab"
 PLIST="${HOME}/Library/LaunchAgents/${LABEL}.plist"
@@ -72,9 +74,32 @@ rm -f "${HOME}/Library/LaunchAgents/${OLD_LABEL}.plist"
 launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
 launchctl bootstrap "gui/${UID_NUM}" "${PLIST}"
 
+install_app() {
+  local dest="$1"
+  rm -rf "${dest}"
+  ditto "${ROOT}/Labrefresh.app" "${dest}"
+  cat > "${dest}/Contents/MacOS/labrefresh" <<APP
+#!/bin/bash
+ROOT="${ROOT}"
+osascript - "\$ROOT" <<'EOF'
+on run argv
+  set root to item 1 of argv
+  tell application "Terminal"
+    activate
+    do script "cd " & quoted form of root & " && ./click-refresh.sh"
+  end tell
+end run
+EOF
+APP
+  chmod +x "${dest}/Contents/MacOS/labrefresh"
+  xattr -cr "${dest}" 2>/dev/null || true
+}
+install_app "${HOME}/Desktop/Labrefresh.app"
+install_app "/Applications/Labrefresh.app"
+
 cat <<EOF
 ${NAME} is installed.
-Schedule: every ${HOURS}h (change with REFRESH_HOURS=2 ./setup.sh)
+Schedule: refreshes every ${HOURS}h, checked every 15 minutes (change with REFRESH_HOURS=2 ./setup.sh)
 Log: ${ROOT}/debug/refresh.log
 Sign in, if you have not yet: ./labrefresh --login
 Refresh by hand: ./labrefresh

@@ -17,6 +17,7 @@ __pycache__/
 
 # Written after a successful refresh; the scheduler uses it
 .last-refresh
+.last-attempt
 
 .venv/
 .DS_Store
